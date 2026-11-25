@@ -164,7 +164,7 @@ impl LiveWalletGateway {
     ) -> io::Result<Self> {
         let sb = seed.as_bytes();
         let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[sb]).0;
-        let pocket_kp = Keypair::from_seed(SignatureScheme::PasskeyP256, pocket_seed);
+        let pocket_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
         let pocket_addr = pocket_kp.address();
 
         if let Ok(NodeRpcResponse::PocketInfo { found: false, .. }) = rpc_call(
@@ -506,7 +506,7 @@ impl LiveWalletGateway {
         let fee = Amount::from_bits(500);
 
         let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[master_seed]).0;
-        let mut kp = Keypair::from_seed(SignatureScheme::PasskeyP256, pocket_seed);
+        let mut kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
 
         let Ok(NodeRpcResponse::PocketInfo {
             found: true, nonce, ..
@@ -675,7 +675,7 @@ impl LiveWalletGateway {
 
         let master_seed = *seed_guard.as_bytes();
         let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[&master_seed]).0;
-        let pocket_kp = Keypair::from_seed(SignatureScheme::PasskeyP256, pocket_seed);
+        let pocket_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
         let stealth_seed = domain_hash("XCR.WALLET.STEALTH_KEY.V1", &[&master_seed]).0;
         let stealth_kp = StealthKeypair::from_seed(&stealth_seed);
 
@@ -787,7 +787,7 @@ impl LiveWalletGateway {
         }
         let fee = Amount::from_bits(500);
         let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[master_seed]).0;
-        let mut kp = Keypair::from_seed(SignatureScheme::PasskeyP256, pocket_seed);
+        let mut kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
 
         let Ok(NodeRpcResponse::PocketInfo {
             found: true, nonce, ..
@@ -908,7 +908,7 @@ impl LiveWalletGateway {
             return r#"{"accepted":false,"error":"invalid xcr://claim# voucher URI"}"#.to_owned();
         };
         let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[master_seed]).0;
-        let pocket_kp = Keypair::from_seed(SignatureScheme::PasskeyP256, pocket_seed);
+        let pocket_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
         let (one_time_address, spend_pub, kdf, schnorr_sig64) =
             voucher.sign_claim_for(&self.pocket_addr);
 

@@ -73,7 +73,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     <div class="grid">
       <!-- 1. Spending Pocket + Keystore Lock/Encrypt -->
       <div class="card">
-        <h2>1. Passkey Spending Pocket &amp; Keystore</h2>
+        <h2>1. Spending Pocket &amp; Keystore</h2>
         <div class="credchip">
           <div class="dots" title="4-Dot Credchip: Pocket · Vault · ZK · Node">
             <div class="dot on"></div><div class="dot on"></div>
@@ -190,7 +190,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
 
       <!-- 6. 24-Word Paper Backup & Savings Vault -->
       <div class="card">
-        <h2>6. 24-Word Backup &amp; Post-Quantum Vault</h2>
+        <h2>6. 24-Word Backup &amp; Savings Vault</h2>
         <div style="display:flex;gap:6px;">
           <button class="sec" style="flex:1" onclick="revealBackup()">Reveal 24 Words</button>
           <button class="sec" style="flex:1" onclick="restoreBackup()">Restore 24 Words</button>
