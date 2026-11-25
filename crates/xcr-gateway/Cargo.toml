@@ -1,0 +1,20 @@
+[package]
+name = "xcr-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stage-4 zero-dependency HTTP/JSON Consumer Pocket & Vault Web Wallet and Merchant POS Terminal."
+
+[dependencies]
+xcr-types = { path = "../xcr-types" }
+xcr-crypto = { path = "../xcr-crypto" }
+xcr-ponc = { path = "../xcr-ponc" }
+xcr-zk = { path = "../xcr-zk" }
+xcr-consensus = { path = "../xcr-consensus" }
+xcr-storage = { path = "../xcr-storage" }
+xcr-net = { path = "../xcr-net" }
+xcr-sdk = { path = "../xcr-sdk" }
+
+[lints]
+workspace = true
