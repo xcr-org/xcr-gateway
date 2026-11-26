@@ -720,15 +720,7 @@ pub(crate) fn json_escape(s: &str) -> String {
 }
 
 pub(crate) fn generate_csrf_token() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(1);
-    let pid = std::process::id();
-    let h = domain_hash(
-        "XCR.GW.CSRF_TOKEN.V1",
-        &[&nanos.to_le_bytes(), &pid.to_le_bytes()],
-    );
+    let h = domain_hash("XCR.GW.CSRF_TOKEN.V1", &[&xcr_crypto::os_random_32()]);
     h.to_hex()[..32].to_owned()
 }
 

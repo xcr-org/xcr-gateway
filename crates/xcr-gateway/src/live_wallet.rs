@@ -118,21 +118,15 @@ impl LiveWalletGateway {
             {
                 fs::create_dir_all(parent)?;
             }
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
+            let os_ent = xcr_crypto::os_random_32();
             let seed = domain_hash(
                 "XCR.GW.LIVE_WALLET.V1",
-                &[
-                    &nanos.to_le_bytes(),
-                    wallet_path.to_string_lossy().as_bytes(),
-                ],
+                &[&os_ent, wallet_path.to_string_lossy().as_bytes()],
             )
             .0;
             let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
-                let mut salt = [0u8; 16];
-                salt.copy_from_slice(&seed[..16]);
+                // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
+                let salt = xcr_crypto::os_random_16();
                 let sealed = encrypt_wallet_seed(&seed, pw, salt, 1)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
                 fs::write(wallet_path, sealed)?;
@@ -224,11 +218,8 @@ impl LiveWalletGateway {
         }
         if let Some(ref current_seed) = self.unlocked_seed {
             // Encrypt wallet on disk with `XCRENC01`!
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let h = domain_hash("XCR.GW.ENC_SALT.V1", &[&nanos.to_le_bytes()]).0;
+            let os_ent = xcr_crypto::os_random_32();
+            let h = domain_hash("XCR.GW.ENC_SALT.V1", &[&os_ent]).0;
             let mut salt = [0u8; 16];
             salt.copy_from_slice(&h[..16]);
             match encrypt_wallet_seed(current_seed.as_bytes(), password, salt, 1) {
@@ -802,13 +793,10 @@ impl LiveWalletGateway {
             return r#"{"accepted":false,"error":"Pocket not registered"}"#.to_owned();
         };
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let os_ent = xcr_crypto::os_random_32();
         let secret = domain_hash(
             "XCR.GW.VOUCHER_SK.V1",
-            &[master_seed, &nonce.to_le_bytes(), &nanos.to_le_bytes()],
+            &[master_seed, &nonce.to_le_bytes(), &os_ent],
         )
         .0;
         let voucher = BearerVoucher::new(
@@ -991,11 +979,8 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"unlock wallet first"}"#.to_owned();
         };
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.SHAMIR.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.SHAMIR.V1", &[&os_ent]).0;
         match split_secret_shamir(seed.as_bytes(), k, n, &ent) {
             Ok(shares) => {
                 let items: Vec<String> = shares
@@ -1227,11 +1212,8 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.FROST.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.FROST.V1", &[&os_ent]).0;
         match frost_split_pocket_key(seed.as_bytes(), k, n, &ent) {
             Ok(shares) => {
                 let items: Vec<String> = shares
@@ -1260,19 +1242,16 @@ impl LiveWalletGateway {
         let recipient = self
             .resolve_pocket_target(to_str)
             .unwrap_or(self.pocket_addr);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.HTLC.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.HTLC.V1", &[&os_ent]).0;
         let (preimage, hashlock) = generate_htlc_secret(&ent);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let exp = now.saturating_add(3_600);
-        let mut salt = [0u8; 16];
-        salt.copy_from_slice(&ent[..16]);
+        // Public salt must not reveal bytes of the HTLC preimage entropy.
+        let salt = xcr_crypto::os_random_16();
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
             seed.as_bytes(),
@@ -1336,11 +1315,8 @@ impl LiveWalletGateway {
         let payee = self
             .resolve_pocket_target(payee_str)
             .unwrap_or(self.pocket_addr);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.CHAN.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.CHAN.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
         let now = SystemTime::now()
@@ -1422,11 +1398,8 @@ impl LiveWalletGateway {
         let payee = self
             .resolve_pocket_target(payee_str)
             .unwrap_or(self.pocket_addr);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.CHK.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.CHK.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
         let exp = SystemTime::now()
@@ -1486,11 +1459,8 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.SESS.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.SESS.V1", &[&os_ent]).0;
         let exp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1510,11 +1480,8 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let ent = domain_hash("XCR.GW.ASSET.V1", &[&nanos.to_le_bytes()]).0;
+        let os_ent = xcr_crypto::os_random_32();
+        let ent = domain_hash("XCR.GW.ASSET.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
