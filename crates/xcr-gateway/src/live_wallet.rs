@@ -25,8 +25,8 @@ use xcr_sdk::{
     combine_secret_shamir, decode_mnemonic_24, encode_mnemonic_24, encrypt_wallet_seed,
     format_blink_action_json, format_well_known_pay_json, frost_split_pocket_key,
     generate_htlc_secret, hex_decode_array, is_encrypted_wallet_bytes, open_wallet_bytes,
-    parse_decimal_xcr, resolve_remote_handle, sign_check_cancel, sign_check_cash, sign_htlc_lock,
-    sign_paychan_open, split_secret_shamir,
+    parse_decimal_xcr, sign_check_cancel, sign_check_cash, sign_htlc_lock, sign_paychan_open,
+    split_secret_shamir,
 };
 use xcr_types::{
     Address, Amount, EpochId, FeeSplit, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
@@ -393,8 +393,14 @@ impl LiveWalletGateway {
         let resolved_uri = if StealthMetaAddress::from_uri(uri.trim()).is_some() {
             uri.trim().to_owned()
         } else {
-            let (meta, _, _) = self.resolve_target(uri, uri);
-            meta.to_uri()
+            // Never save a contact we can't resolve: it would point every later payment at
+            // an address nobody can spend from.
+            match self.resolve_target(uri, "") {
+                Ok((meta, _, _)) => meta.to_uri(),
+                Err(e) => {
+                    return format!(r#"{{"saved":false,"error":"{}"}}"#, json_escape(&e));
+                }
+            }
         };
         if !book.upsert(clean_alias, &resolved_uri) {
             return r#"{"saved":false,"error":"invalid stealth destination"}"#.to_owned();
@@ -443,40 +449,21 @@ impl LiveWalletGateway {
         }
     }
 
+    /// Resolves a recipient (or, when it's blank, the invoice text) with the resolver every
+    /// wallet shares, using this wallet's saved contacts and node. Unrecognised text is an
+    /// error, never a hashed address.
     fn resolve_target(
         &self,
         raw: &str,
         invoice_fallback: &str,
-    ) -> (StealthMetaAddress, Option<Amount>, Option<String>) {
-        let trimmed = if raw.trim().is_empty() {
+    ) -> Result<(StealthMetaAddress, Option<Amount>, Option<String>), String> {
+        let target = if raw.trim().is_empty() {
             invoice_fallback
         } else {
-            raw.trim()
+            raw
         };
-        if let Some(meta) = StealthMetaAddress::from_uri(trimmed) {
-            return (meta, None, None);
-        }
-        if let Some(req) = PaymentRequestUri::parse(trimmed) {
-            let (meta, _, _) = self.resolve_target(&req.recipient, invoice_fallback);
-            let m = match (req.invoice, req.memo) {
-                (Some(i), Some(n)) => Some(format!("{i}: {n}")),
-                (Some(i), None) => Some(i),
-                (None, Some(n)) => Some(n),
-                (None, None) => None,
-            };
-            return (meta, req.amount, m);
-        }
-        let book = LocalHandleBook::load(&self.wallet_path.with_extension("aliases"));
-        if let Some(meta) = book.resolve(trimmed) {
-            return (meta, None, None);
-        }
-        if ((trimmed.contains('@') && !trimmed.starts_with('@')) || trimmed.starts_with('$'))
-            && let Ok(meta) = resolve_remote_handle(trimmed, Duration::from_millis(2_500))
-        {
-            return (meta, None, None);
-        }
-        let s = domain_hash("XCR.CLI.RECIPIENT.V1", &[trimmed.as_bytes()]).0;
-        (StealthKeypair::from_seed(&s).meta_address(), None, None)
+        xcr_cli::resolve_recipient_destination(Some(&self.wallet_path), target, self.node_addr)
+            .map_err(|e| e.to_string())
     }
 
     fn handle_pay(
@@ -513,7 +500,12 @@ impl LiveWalletGateway {
                 .to_owned();
         };
 
-        let (target_meta, uri_amt, uri_memo) = self.resolve_target(recipient, invoice);
+        let (target_meta, uri_amt, uri_memo) = match self.resolve_target(recipient, invoice) {
+            Ok(t) => t,
+            Err(e) => {
+                return format!(r#"{{"accepted":false,"error":"{}"}}"#, json_escape(&e));
+            }
+        };
         let amount = uri_amt.filter(|a| !a.is_zero()).unwrap_or(base_amount);
         let effective_memo = if !invoice.trim().is_empty() {
             invoice.trim().to_owned()
@@ -1137,6 +1129,21 @@ impl LiveWalletGateway {
     }
 
     fn handle_pay_multi(&mut self, batch_raw: &str) -> String {
+        // Check every recipient before paying anyone, so a bad leg can't leave the batch
+        // half sent.
+        for leg in batch_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let dest = leg.split(':').next().unwrap_or("").trim();
+            if let Err(e) = self.resolve_target(dest, "") {
+                return format!(
+                    r#"{{"ok":false,"error":"{}: nothing was sent"}}"#,
+                    json_escape(&e)
+                );
+            }
+        }
         let mut count = 0usize;
         for leg in batch_raw
             .split(',')
