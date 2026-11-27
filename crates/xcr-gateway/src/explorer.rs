@@ -24,13 +24,6 @@ use crate::jsonrpc::handle_jsonrpc_post;
 use crate::webhook::EMBED_CHECKOUT_JS;
 use crate::{json_escape, percent_decode, query_param, read_http_request, write_http_response};
 
-/// Default 3-continent Testnet validator seeds monitored by `--explorer`.
-pub const DEFAULT_EXPLORER_SEEDS: &[(&str, &str)] = &[
-    ("North America (NYC)", "162.243.166.102:9501"),
-    ("Europe (Frankfurt)", "167.71.138.246:9501"),
-    ("Asia-Pacific (Singapore)", "139.59.229.45:9501"),
-];
-
 struct SeedProbe {
     region: String,
     endpoint: SocketAddr,
@@ -320,6 +313,15 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
             regions_str
         )
     }
+}
+
+/// The public Testnet seed nodes monitored by `--explorer`, labelled by region. Both lists come
+/// from `xcr_consensus`, the only copy of the seed nodes.
+pub fn default_explorer_seeds() -> impl Iterator<Item = (&'static str, &'static str)> {
+    xcr_consensus::SEED_NODE_REGIONS
+        .iter()
+        .copied()
+        .zip(xcr_consensus::TESTNET_SEED_NODES.iter().copied())
 }
 
 /// Runs the public read-only HTTP Testnet Explorer on `listener`.

@@ -3,7 +3,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{self, Command};
 
-use xcr_gateway::explorer::{DEFAULT_EXPLORER_SEEDS, serve_explorer};
+use xcr_gateway::explorer::{default_explorer_seeds, serve_explorer};
 use xcr_gateway::live_wallet::serve_live_wallet_gateway_full;
 use xcr_gateway::serve_gateway;
 
@@ -50,7 +50,8 @@ fn main() {
                 i += 2;
             }
             "--testnet" => {
-                live_node_addr.get_or_insert_with(|| "162.243.166.102:9501".parse().unwrap());
+                live_node_addr
+                    .get_or_insert_with(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
                 network_label = String::from("Global Public Testnet");
                 i += 1;
             }
@@ -120,9 +121,8 @@ fn main() {
 
     if explorer_mode {
         if custom_seeds.is_empty() {
-            custom_seeds = DEFAULT_EXPLORER_SEEDS
-                .iter()
-                .map(|&(name, addr)| (name.to_owned(), addr.parse().unwrap()))
+            custom_seeds = default_explorer_seeds()
+                .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
                 .collect();
         }
         println!("==========================================================================");
@@ -141,7 +141,8 @@ fn main() {
     }
 
     if live_node_addr.is_some() || wallet_path.is_some() {
-        let target_node = live_node_addr.unwrap_or_else(|| "162.243.166.102:9501".parse().unwrap());
+        let target_node =
+            live_node_addr.unwrap_or_else(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
         let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
         println!("==========================================================================");
         println!("  Credits (∀ / XCR) — Live Network Wallet & Merchant POS Terminal");
