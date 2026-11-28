@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::tx_signing_digest;
 use xcr_crypto::{
-    Keypair, Scalar, SignatureScheme, StealthKeypair, StealthMetaAddress, StealthOutput,
-    decrypt_stealth_memo, derive_stealth_output, domain_hash, encrypt_stealth_memo,
+    Scalar, StealthKeypair, StealthMetaAddress, StealthOutput, decrypt_stealth_memo,
+    derive_stealth_output, domain_hash, encrypt_stealth_memo,
 };
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
 use xcr_sdk::{
@@ -157,8 +157,7 @@ impl LiveWalletGateway {
         rendered_wallet_html: String,
     ) -> io::Result<Self> {
         let sb = seed.as_bytes();
-        let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[sb]).0;
-        let pocket_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
+        let pocket_kp = xcr_sdk::pocket_keypair(sb);
         let pocket_addr = pocket_kp.address();
 
         if let Ok(NodeRpcResponse::PocketInfo { found: false, .. }) = rpc_call(
@@ -180,8 +179,7 @@ impl LiveWalletGateway {
             );
         }
 
-        let stealth_seed = domain_hash("XCR.WALLET.STEALTH_KEY.V1", &[sb]).0;
-        let stealth_meta = StealthKeypair::from_seed(&stealth_seed).meta_address();
+        let stealth_meta = xcr_sdk::stealth_keypair(sb).meta_address();
         let vault = VaultState::new(
             Amount::ZERO,
             86_400_000,
@@ -483,8 +481,7 @@ impl LiveWalletGateway {
         }
         let fee = Amount::from_bits(500);
 
-        let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[master_seed]).0;
-        let mut kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
+        let mut kp = xcr_sdk::pocket_keypair(master_seed);
 
         let Ok(NodeRpcResponse::PocketInfo {
             found: true, nonce, ..
@@ -657,10 +654,8 @@ impl LiveWalletGateway {
         self.last_stealth_sweep = Some(Instant::now());
 
         let master_seed = *seed_guard.as_bytes();
-        let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[&master_seed]).0;
-        let pocket_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
-        let stealth_seed = domain_hash("XCR.WALLET.STEALTH_KEY.V1", &[&master_seed]).0;
-        let stealth_kp = StealthKeypair::from_seed(&stealth_seed);
+        let pocket_kp = xcr_sdk::pocket_keypair(&master_seed);
+        let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
         let outputs: Vec<StealthOutputRecordV2> = match rpc_call(
             self.node_addr,
@@ -769,8 +764,7 @@ impl LiveWalletGateway {
             return r#"{"accepted":false,"error":"invalid XCR amount"}"#.to_owned();
         }
         let fee = Amount::from_bits(500);
-        let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[master_seed]).0;
-        let mut kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
+        let mut kp = xcr_sdk::pocket_keypair(master_seed);
 
         let Ok(NodeRpcResponse::PocketInfo {
             found: true, nonce, ..
@@ -887,8 +881,7 @@ impl LiveWalletGateway {
         let Some(voucher) = BearerVoucher::parse(uri) else {
             return r#"{"accepted":false,"error":"invalid xcr://claim# voucher URI"}"#.to_owned();
         };
-        let pocket_seed = domain_hash("XCR.WALLET.POCKET_KEY.V1", &[master_seed]).0;
-        let pocket_kp = Keypair::from_seed(SignatureScheme::PocketSchnorr25519, pocket_seed);
+        let pocket_kp = xcr_sdk::pocket_keypair(master_seed);
         let (one_time_address, spend_pub, kdf, schnorr_sig64) =
             voucher.sign_claim_for(&self.pocket_addr);
 
