@@ -12,7 +12,6 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_consensus::tx_signing_digest;
 use xcr_crypto::{
     Scalar, StealthKeypair, StealthMetaAddress, StealthOutput, decrypt_stealth_memo,
     derive_stealth_output, domain_hash, encrypt_stealth_memo,
@@ -564,8 +563,7 @@ impl LiveWalletGateway {
             commitment: commitment_hash,
             innocence_nullifier,
         };
-        let tx_id = tx_signing_digest(&kind);
-        let sig_bytes = kp.sign(tx_id.as_bytes()).to_bytes();
+        let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&mut kp, &kind);
 
         let req = NodeRpcRequest::SubmitBulletproofFastPay {
             tx: Transaction {
@@ -814,8 +812,7 @@ impl LiveWalletGateway {
             commitment: commitment_hash,
             innocence_nullifier: None,
         };
-        let tx_id = tx_signing_digest(&kind);
-        let sig_bytes = kp.sign(tx_id.as_bytes()).to_bytes();
+        let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&mut kp, &kind);
 
         match rpc_call(
             self.node_addr,
