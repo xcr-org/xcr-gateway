@@ -120,12 +120,7 @@ impl LiveWalletGateway {
             {
                 fs::create_dir_all(parent)?;
             }
-            let os_ent = xcr_crypto::os_random_32();
-            let seed = domain_hash(
-                "XCR.GW.LIVE_WALLET.V1",
-                &[&os_ent, wallet_path.to_string_lossy().as_bytes()],
-            )
-            .0;
+            let seed = xcr_sdk::new_master_seed();
             let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
                 // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
                 let salt = xcr_crypto::os_random_16();
@@ -158,6 +153,12 @@ impl LiveWalletGateway {
         csrf_token: String,
         rendered_wallet_html: String,
     ) -> io::Result<Self> {
+        if !xcr_sdk::is_current_seed(seed.as_bytes()) {
+            println!(
+                "Warning: {} was made by an earlier build and its key can be guessed. Move its money with `xcr-cli move-wallet` before mainnet.",
+                wallet_path.display()
+            );
+        }
         let sb = seed.as_bytes();
         let pocket_kp = xcr_sdk::pocket_keypair(sb);
         let pocket_addr = pocket_kp.address();
