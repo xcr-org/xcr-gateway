@@ -249,11 +249,13 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         </label>
       </div>
 
-      <!-- 10. K-of-N FROST Threshold Schnorr Multi-Sig -->
+      <!-- 10. K-of-N hybrid multisig (each member signs separately; quantum-safe) -->
       <div class="card">
-        <h2>10. 2-of-3 FROST Threshold Multi-Sig (0B Overhead)</h2>
-        <button class="sec" onclick="splitFrost()">Generate 2-of-3 FROST Co-Signing Shares</button>
-        <textarea id="frostBox" rows="2" class="mono" placeholder="xcrfrost1_... Curve25519 scalar shares (never reconstructs key)"></textarea>
+        <h2>10. Multisig Co-Signing (k-of-n Hybrid Signatures)</h2>
+        <input type="text" id="msigPolicy" placeholder="Paste the account's xcrmsig1_... policy" class="mono" />
+        <input type="text" id="msigUnsigned" placeholder="Paste xcrunsigned1_... from the multisig account" class="mono" />
+        <button class="sec" onclick="signMultisig()">Sign as This Member</button>
+        <textarea id="msigBox" rows="2" class="mono" placeholder="xcrshare1_... member signature: send it to whoever combines the shares"></textarea>
       </div>
 
       <!-- 11. HTLC Atomic Swaps & Streaming PayChan -->
@@ -619,9 +621,11 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       const r = await apiPost(`/api/cold/sign?unsigned=${u}`);
       document.getElementById('coldIn').value = r.ok ? r.signed_uri : (r.error || 'Failed');
     }
-    async function splitFrost() {
-      const r = await apiPost('/api/frost/split?k=2&n=3');
-      document.getElementById('frostBox').value = r.ok ? r.shares.join('\n') : (r.error || 'Failed');
+    async function signMultisig() {
+      const p = encodeURIComponent(document.getElementById('msigPolicy').value);
+      const u = encodeURIComponent(document.getElementById('msigUnsigned').value);
+      const r = await apiPost(`/api/multisig/sign?policy=${p}&unsigned=${u}`);
+      document.getElementById('msigBox').value = r.ok ? r.share_uri : (r.error || 'Failed');
     }
     let activeChanId = '';
     async function lockHtlcSwap() {

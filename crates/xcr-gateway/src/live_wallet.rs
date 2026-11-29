@@ -22,9 +22,9 @@ use xcr_sdk::{
     LocalHandleBook, NativeAssetMint, PLAIN_WALLET_MAGIC, PayChanVoucher, PaymentRequestUri,
     QrCode, SessionKeyGrant, ShamirShare, SubscriptionBook, UnsignedColdTransfer, ZeroizingSeed,
     combine_secret_shamir, decode_mnemonic_24, encode_mnemonic_24, encrypt_wallet_seed,
-    format_blink_action_json, format_well_known_pay_json, frost_split_pocket_key,
-    generate_htlc_secret, hex_decode_array, is_encrypted_wallet_bytes, open_wallet_bytes,
-    parse_decimal_xcr, sign_check_cancel, sign_check_cash, sign_htlc_lock, sign_paychan_open,
+    format_blink_action_json, format_well_known_pay_json, generate_htlc_secret, hex_decode_array,
+    is_encrypted_wallet_bytes, multisig_sign_cold_transfer, open_wallet_bytes, parse_decimal_xcr,
+    policy_from_uri, sign_check_cancel, sign_check_cash, sign_htlc_lock, sign_paychan_open,
     split_secret_shamir,
 };
 use xcr_types::{
@@ -1240,24 +1240,22 @@ impl LiveWalletGateway {
         None
     }
 
-    fn handle_frost_split(&self, k: u8, n: u8) -> String {
+    /// Signs an `xcrunsigned1_` transfer from a multisig account as one member (this wallet),
+    /// returning the `xcrshare1_` member signature for the combiner (`QUANTUM_READINESS.md`
+    /// item 10).
+    fn handle_multisig_sign(&self, policy_uri: &str, unsigned_uri: &str) -> String {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let os_ent = xcr_crypto::os_random_32();
-        let ent = domain_hash("XCR.GW.FROST.V1", &[&os_ent]).0;
-        match frost_split_pocket_key(seed.as_bytes(), k, n, &ent) {
-            Ok(shares) => {
-                let items: Vec<String> = shares
-                    .iter()
-                    .map(|sh| format!("\"{}\"", sh.to_uri()))
-                    .collect();
-                format!(r#"{{"ok":true,"shares":[{}]}}"#, items.join(","))
-            }
-            Err(e) => format!(
-                r#"{{"ok":false,"error":"{}"}}"#,
-                json_escape(&e.to_string())
-            ),
+        let Some(policy) = policy_from_uri(policy_uri) else {
+            return r#"{"ok":false,"error":"invalid xcrmsig1_ policy"}"#.to_owned();
+        };
+        let Some(u) = UnsignedColdTransfer::from_uri(unsigned_uri) else {
+            return r#"{"ok":false,"error":"invalid xcrunsigned1_ URI"}"#.to_owned();
+        };
+        match multisig_sign_cold_transfer(&policy, seed.as_bytes(), &u) {
+            Ok(share) => format!(r#"{{"ok":true,"share_uri":"{}"}}"#, share.to_uri()),
+            Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(e)),
         }
     }
 
@@ -1758,17 +1756,17 @@ pub fn serve_live_wallet_gateway_full(
                     Cow::Owned(gw.handle_pay_multi(&b)),
                 )
             }
-            ("POST", "/api/frost/split") => {
-                let k = query_param(query, "k")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(2);
-                let n = query_param(query, "n")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(3);
+            ("POST", "/api/multisig/sign") => {
+                let p = query_param(query, "policy")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let u = query_param(query, "unsigned")
+                    .map(percent_decode)
+                    .unwrap_or_default();
                 (
                     "200 OK",
                     "application/json",
-                    Cow::Owned(gw.handle_frost_split(k, n)),
+                    Cow::Owned(gw.handle_multisig_sign(&p, &u)),
                 )
             }
             ("POST", "/api/htlc/lock") => {
