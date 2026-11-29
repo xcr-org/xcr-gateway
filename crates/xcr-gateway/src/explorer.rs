@@ -35,8 +35,15 @@ struct SeedProbe {
     total_burned: Amount,
     finalized_tx_count: u64,
     state_root: String,
-    connected_peers: u32,
-    active_miners: u32,
+    // `None` when the validator only answered the older `GetStatus`, which has no peer counts.
+    connected_peers: Option<u32>,
+    active_miners: Option<u32>,
+    peers_seen_24h: Option<u32>,
+}
+
+/// A count for JSON: the number, or `null` when unknown.
+fn json_count(n: Option<u32>) -> String {
+    n.map_or_else(|| String::from("null"), |v| v.to_string())
 }
 
 fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
@@ -50,6 +57,7 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
         validator_address,
         connected_peers,
         active_miners,
+        peers_seen_24h,
     }) = rpc_call(
         ep,
         &NodeRpcRequest::GetNetworkTelemetry,
@@ -66,8 +74,9 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
             total_burned,
             finalized_tx_count,
             state_root: state_root.to_string(),
-            connected_peers,
-            active_miners,
+            connected_peers: Some(connected_peers),
+            active_miners: Some(active_miners),
+            peers_seen_24h: Some(peers_seen_24h),
         };
     }
 
@@ -91,8 +100,9 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
             total_burned,
             finalized_tx_count,
             state_root: state_root.to_string(),
-            connected_peers: 2,
-            active_miners: 3,
+            connected_peers: None,
+            active_miners: None,
+            peers_seen_24h: None,
         },
         _ => SeedProbe {
             region: reg,
@@ -105,8 +115,9 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
             total_burned: Amount::ZERO,
             finalized_tx_count: 0,
             state_root: String::from("offline"),
-            connected_peers: 0,
-            active_miners: 0,
+            connected_peers: None,
+            active_miners: None,
+            peers_seen_24h: None,
         },
     }
 }
@@ -156,11 +167,18 @@ fn build_explorer_json_opts(seeds: &[(String, SocketAddr)], show_endpoints: bool
         .copied()
         .max_by_key(|p| (p.epoch, p.finalized_tx_count));
 
-    let active_network_nodes = online_probes
+    // Computers in the network: each validator plus the peers it reports. Validators see
+    // mostly the same peers, so the largest view is the best estimate without double counting.
+    let nodes_online_now = online_probes
         .iter()
-        .map(|p| p.active_miners.max(p.connected_peers + 1))
+        .filter_map(|p| p.connected_peers)
         .max()
-        .unwrap_or(online_probes.len() as u32);
+        .map(|n| n + 1);
+    let nodes_seen_24h = online_probes
+        .iter()
+        .filter_map(|p| p.peers_seen_24h)
+        .max()
+        .map(|n| n + 1);
 
     let (highest_epoch, circulating_str, burned_str, tx_count, canonical_root, consensus_synced) =
         if let Some(top) = best {
@@ -191,7 +209,7 @@ fn build_explorer_json_opts(seeds: &[(String, SocketAddr)], show_endpoints: bool
             nodes_json.push(',');
         }
         nodes_json.push_str(&format!(
-            r#"{{"region":"{}"{},"online":{},"rtt_ms":{},"validator":"{}","epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"connected_peers":{},"active_miners":{},"state_root":"{}"}}"#,
+            r#"{{"region":"{}"{},"online":{},"rtt_ms":{},"validator":"{}","epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"connected_peers":{},"peers_seen_24h":{},"active_miners":{},"state_root":"{}"}}"#,
             json_escape(&p.region),
             if show_endpoints {
                 format!(r#","endpoint":"{}""#, p.endpoint)
@@ -205,21 +223,23 @@ fn build_explorer_json_opts(seeds: &[(String, SocketAddr)], show_endpoints: bool
             p.circulating_supply.format_symbolic(),
             p.total_burned.format_symbolic(),
             p.finalized_tx_count,
-            p.connected_peers,
-            p.active_miners,
+            json_count(p.connected_peers),
+            json_count(p.peers_seen_24h),
+            json_count(p.active_miners),
             json_escape(&p.state_root),
         ));
     }
 
     format!(
-        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"online_validators":{},"total_validators":{},"active_network_nodes":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}","validators":[{}]}}"#,
+        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"online_validators":{},"total_validators":{},"nodes_online_now":{},"nodes_seen_24h":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}","validators":[{}]}}"#,
         now_unix,
         NetworkProfile::TestnetBeta.chain_id(),
         MAINNET_GENESIS_ISO8601,
         countdown_secs,
         online_probes.len(),
         probes.len(),
-        active_network_nodes,
+        json_count(nodes_online_now),
+        json_count(nodes_seen_24h),
         consensus_synced,
         highest_epoch,
         circulating_str,
@@ -693,7 +713,7 @@ async function refresh() {
   try {
     const r = await fetch('/api/explorer', { cache: 'no-store' });
     const d = await r.json();
-    document.getElementById('m-nodes').textContent = `${d.active_network_nodes} Online`;
+    document.getElementById('m-nodes').textContent = `${d.nodes_online_now ?? ''} Online`;
     document.getElementById('m-epoch').textContent = d.epoch;
     document.getElementById('m-supply').textContent = d.circulating_supply;
     document.getElementById('m-burned').textContent = d.total_burned;
@@ -704,7 +724,7 @@ async function refresh() {
     const htxt = document.getElementById('health-text');
     if (d.consensus_synced) {
       pill.style.color = 'var(--green)';
-      htxt.textContent = `BFT Quorum Healthy (${d.online_validators}/${d.total_validators} Seeds · ${d.active_network_nodes} Active Miners)`;
+      htxt.textContent = `BFT Quorum Healthy (${d.online_validators}/${d.total_validators} Seeds · ${d.nodes_online_now ?? '?'} online now)`;
     } else {
       pill.style.color = 'var(--amber)';
       htxt.textContent = `Syncing (${d.online_validators}/${d.total_validators} Seeds Online)`;
@@ -717,7 +737,7 @@ async function refresh() {
         <td class="${v.online ? 'ok' : 'bad'}">${v.online ? 'ONLINE' : 'OFFLINE'}</td>
         <td class="mono">${v.validator}</td>
         <td class="mono">${v.epoch}</td>
-        <td class="mono">${v.online ? v.connected_peers + ' peers (' + v.active_miners + ' miners)' : '—'}</td>
+        <td class="mono">${v.online && v.connected_peers !== null ? v.connected_peers + ' online, ' + v.peers_seen_24h + ' today' : '—'}</td>
         <td class="mono">${v.finalized_txs.toLocaleString()}</td>
         <td class="mono">${v.online ? v.rtt_ms + ' ms' : '—'}</td>
         <td class="mono" title="${v.state_root}">${v.state_root.slice(0, 18)}…${v.state_root.slice(-10)}</td>
@@ -757,7 +777,8 @@ mod tests {
         assert_eq!(code_api, 200);
         assert!(json.contains(r#""network":"xcr-testnet-beta-2027""#));
         assert!(json.contains(r#""mainnet_genesis_utc":"2027-01-01T00:00:00Z""#));
-        assert!(json.contains(r#""active_network_nodes":"#));
+        assert!(json.contains(r#""nodes_online_now":"#));
+        assert!(json.contains(r#""nodes_seen_24h":"#));
         assert!(json.contains(r#""validators":["#));
     }
 }

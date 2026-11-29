@@ -42,16 +42,18 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     validator_address,
                     connected_peers,
                     active_miners,
+                    peers_seen_24h,
                 }) => rpc_ok(
                     &id_val,
                     &format!(
-                        r#"{{"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"active_miners":{},"connected_peers":{},"validator":"{}","state_root":"{}"}}"#,
+                        r#"{{"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"active_miners":{},"connected_peers":{},"peers_seen_24h":{},"validator":"{}","state_root":"{}"}}"#,
                         epoch.0,
                         circulating_supply.format_symbolic(),
                         total_burned.format_symbolic(),
                         finalized_tx_count,
                         active_miners,
                         connected_peers,
+                        peers_seen_24h,
                         validator_address,
                         state_root
                     ),
