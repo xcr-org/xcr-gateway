@@ -519,7 +519,11 @@ impl LiveWalletGateway {
             ],
         )
         .0;
-        let (stealth_out, shared_secret) = derive_stealth_output(&target_meta, &eph_seed);
+        let Some((stealth_out, shared_secret)) = derive_stealth_output(&target_meta, &eph_seed)
+        else {
+            return r#"{"ok":false,"error":"recipient stealth address has an invalid ML-KEM key"}"#
+                .to_owned();
+        };
 
         let gamma = Scalar::hash_from_parts(
             "XCR.CLI.BP_GAMMA.V1",
@@ -593,6 +597,7 @@ impl LiveWalletGateway {
                         ephemeral_pub: stealth_out.ephemeral_pub,
                         view_tag: stealth_out.view_tag,
                         encrypted_memo,
+                        kem_ciphertext: stealth_out.kem_ciphertext.clone(),
                     },
                     Duration::from_millis(2_500),
                 );
@@ -668,7 +673,7 @@ impl LiveWalletGateway {
             ) {
                 Ok(NodeRpcResponse::StealthOutputs { outputs }) => outputs
                     .into_iter()
-                    .map(|(a, amt, eph, vt)| (a, amt, eph, vt, Vec::new()))
+                    .map(|(a, amt, eph, vt, ct)| (a, amt, eph, vt, Vec::new(), ct))
                     .collect(),
                 _ => {
                     return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#
@@ -685,12 +690,13 @@ impl LiveWalletGateway {
         let mut claimed_count = 0usize;
         let mut claimed_sum = Amount::ZERO;
         let mut memos_json = Vec::new();
-        for (one_time_address, _, ephemeral_pub, view_tag, enc_memo) in outputs {
+        for (one_time_address, _, ephemeral_pub, view_tag, enc_memo, kem_ciphertext) in outputs {
             if self.scanned_non_mine.contains(&one_time_address) {
                 continue;
             }
             let cand = StealthOutput {
                 ephemeral_pub,
+                kem_ciphertext,
                 view_tag,
                 one_time_address,
             };
@@ -709,7 +715,7 @@ impl LiveWalletGateway {
                         claimant_pubkey: pocket_kp.public_key(),
                         spend_pub: stealth_kp.meta_address().spend_pub,
                         kdf,
-                        schnorr_sig64: sig64,
+                        claim_signature: sig64,
                     },
                     LIVE_RPC_TIMEOUT,
                 ) {
@@ -842,6 +848,7 @@ impl LiveWalletGateway {
                         ephemeral_pub: stealth_out.ephemeral_pub,
                         view_tag: stealth_out.view_tag,
                         encrypted_memo,
+                        kem_ciphertext: stealth_out.kem_ciphertext.clone(),
                     },
                     Duration::from_millis(2_500),
                 );
@@ -879,7 +886,7 @@ impl LiveWalletGateway {
             return r#"{"accepted":false,"error":"invalid xcr://claim# voucher URI"}"#.to_owned();
         };
         let pocket_kp = xcr_sdk::pocket_keypair(master_seed);
-        let (one_time_address, spend_pub, kdf, schnorr_sig64) =
+        let (one_time_address, spend_pub, kdf, claim_signature) =
             voucher.sign_claim_for(&self.pocket_addr);
 
         match rpc_call(
@@ -890,7 +897,7 @@ impl LiveWalletGateway {
                 claimant_pubkey: pocket_kp.public_key(),
                 spend_pub,
                 kdf,
-                schnorr_sig64,
+                claim_signature,
             },
             LIVE_RPC_TIMEOUT,
         ) {
