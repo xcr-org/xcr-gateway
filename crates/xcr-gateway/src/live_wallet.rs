@@ -54,6 +54,8 @@ struct LiveWalletGateway {
     pocket_addr: Address,
     stealth_meta: StealthMetaAddress,
     node_addr: SocketAddr,
+    /// Short code of `stealth_meta` once published to the node (`xcrsid1_`).
+    published_short_code: Option<String>,
     network_label: String,
     vault: VaultState,
     clean_tree: AssociationTree,
@@ -94,6 +96,7 @@ impl LiveWalletGateway {
                     encrypted_on_disk: true,
                     pocket_addr: Address::default(),
                     stealth_meta: StealthKeypair::from_seed(&[1u8; 32]).meta_address(),
+                    published_short_code: None,
                     node_addr,
                     network_label,
                     vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
@@ -195,6 +198,7 @@ impl LiveWalletGateway {
             encrypted_on_disk,
             pocket_addr,
             stealth_meta,
+            published_short_code: None,
             node_addr,
             network_label,
             vault,
@@ -449,6 +453,30 @@ impl LiveWalletGateway {
     /// Resolves a recipient (or, when it's blank, the invoice text) with the resolver every
     /// wallet shares, using this wallet's saved contacts and node. Unrecognised text is an
     /// error, never a hashed address.
+    /// What this wallet asks payers to scan: its short code (`xcrsid1_`) once its stealth address
+    /// is published to the node, giving a small QR code; otherwise the full address.
+    fn receive_code(&mut self) -> String {
+        let meta = self.stealth_meta.clone();
+        if let Some(code) = &self.published_short_code
+            && *code == meta.short_code()
+        {
+            return code.clone();
+        }
+        if let Ok(NodeRpcResponse::StealthAddressPublished { id }) = rpc_call(
+            self.node_addr,
+            &NodeRpcRequest::PublishStealthAddress {
+                meta_bytes: meta.to_bytes(),
+            },
+            LIVE_RPC_TIMEOUT,
+        ) && id == meta.id()
+        {
+            let code = meta.short_code();
+            self.published_short_code = Some(code.clone());
+            return code;
+        }
+        meta.to_uri()
+    }
+
     fn resolve_target(
         &self,
         raw: &str,
@@ -1862,7 +1890,7 @@ pub fn serve_live_wallet_gateway_full(
             ("GET", "/api/qr.svg") => {
                 let data = query_param(query, "data")
                     .map(percent_decode)
-                    .unwrap_or_else(|| gw.stealth_meta.to_uri());
+                    .unwrap_or_else(|| gw.receive_code());
                 match QrCode::encode_str(&data) {
                     Ok(qr) => (
                         "200 OK",
