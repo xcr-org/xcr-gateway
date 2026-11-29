@@ -1241,7 +1241,7 @@ impl LiveWalletGateway {
     }
 
     /// Signs an `xcrunsigned1_` transfer from a multisig account as one member (this wallet),
-    /// returning the `xcrshare1_` member signature for the combiner (`QUANTUM_READINESS.md`
+    /// returning the `xcrshare1_` member signature for the combiner (`docs/QUANTUM_READINESS.md`
     /// item 10).
     fn handle_multisig_sign(&self, policy_uri: &str, unsigned_uri: &str) -> String {
         let Some(ref seed) = self.unlocked_seed else {
