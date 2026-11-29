@@ -112,6 +112,17 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
 }
 
 fn build_explorer_json(seeds: &[(String, SocketAddr)]) -> String {
+    build_explorer_json_opts(seeds, true)
+}
+
+/// The explorer JSON for publishing as a static file (`xcr-gateway --snapshot`): the same
+/// figures, without the validators' network addresses. The apps and nodes already know
+/// them, and a public page has no use for them.
+pub fn explorer_snapshot_json(seeds: &[(String, SocketAddr)]) -> String {
+    build_explorer_json_opts(seeds, false)
+}
+
+fn build_explorer_json_opts(seeds: &[(String, SocketAddr)], show_endpoints: bool) -> String {
     let mut probes: Vec<SeedProbe> = Vec::with_capacity(seeds.len());
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(seeds.len());
@@ -180,9 +191,13 @@ fn build_explorer_json(seeds: &[(String, SocketAddr)]) -> String {
             nodes_json.push(',');
         }
         nodes_json.push_str(&format!(
-            r#"{{"region":"{}","endpoint":"{}","online":{},"rtt_ms":{},"validator":"{}","epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"connected_peers":{},"active_miners":{},"state_root":"{}"}}"#,
+            r#"{{"region":"{}"{},"online":{},"rtt_ms":{},"validator":"{}","epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"connected_peers":{},"active_miners":{},"state_root":"{}"}}"#,
             json_escape(&p.region),
-            p.endpoint,
+            if show_endpoints {
+                format!(r#","endpoint":"{}""#, p.endpoint)
+            } else {
+                String::new()
+            },
             p.online,
             p.rtt_ms,
             json_escape(&p.validator_address),
@@ -197,7 +212,8 @@ fn build_explorer_json(seeds: &[(String, SocketAddr)]) -> String {
     }
 
     format!(
-        r#"{{"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"online_validators":{},"total_validators":{},"active_network_nodes":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}","validators":[{}]}}"#,
+        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"online_validators":{},"total_validators":{},"active_network_nodes":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}","validators":[{}]}}"#,
+        now_unix,
         NetworkProfile::TestnetBeta.chain_id(),
         MAINNET_GENESIS_ISO8601,
         countdown_secs,

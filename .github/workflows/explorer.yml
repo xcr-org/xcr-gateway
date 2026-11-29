@@ -1,0 +1,68 @@
+# Feeds the static practice-network explorer on GitHub Pages (explorer/index.html).
+#
+# Every 10 minutes: probe the public validators with `xcr-gateway --snapshot` and publish the
+# result as explorer.json on the `explorer-data` branch, which the page reads. The branch is
+# replaced on each run (one commit), so it never grows and `main` stays untouched.
+#
+# A stopgap until the explorer has its own HTTPS server with live address lookups.
+# GitHub may delay scheduled runs, and pauses them after 60 days without repository activity.
+name: Practice network explorer
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: explorer-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The gateway only needs rebuilding when the code changes.
+      - name: Restore the gateway build
+        id: bin
+        uses: actions/cache@v4
+        with:
+          path: bin/xcr-gateway
+          key: xcr-gateway-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs') }}
+
+      - name: Install Rust
+        if: steps.bin.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        if: steps.bin.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build xcr-gateway
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release -p xcr-gateway
+          mkdir -p bin
+          cp target/release/xcr-gateway bin/
+
+      - name: Probe the validators
+        run: bin/xcr-gateway --snapshot explorer.json
+
+      - name: Publish to the explorer-data branch
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir publish
+          cp explorer.json publish/
+          cd publish
+          git init -q -b explorer-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add explorer.json
+          git commit -q -m "Explorer snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" explorer-data

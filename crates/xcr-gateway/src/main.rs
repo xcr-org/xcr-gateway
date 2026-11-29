@@ -29,6 +29,7 @@ fn main() {
     let mut webhook_secret = String::from("whsec_xcr_default");
     let mut network_label = String::from("Live P2P Mesh");
     let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
+    let mut snapshot_path: Option<PathBuf> = None;
 
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
@@ -87,6 +88,10 @@ fn main() {
                 explorer_mode = true;
                 i += 1;
             }
+            "--snapshot" if i + 1 < args.len() => {
+                snapshot_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--seeds" if i + 1 < args.len() => {
                 explorer_mode = true;
                 for entry in args[i + 1]
@@ -105,11 +110,28 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--open] [--data-dir PATH] [--explorer] [--seeds Name=IP:PORT,...] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--open] [--data-dir PATH] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
         }
+    }
+
+    // One-shot: probe the validators, write the public explorer JSON, exit. Used by the
+    // scheduled GitHub Actions job that feeds the static explorer on GitHub Pages.
+    if let Some(path) = snapshot_path {
+        if custom_seeds.is_empty() {
+            custom_seeds = default_explorer_seeds()
+                .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
+                .collect();
+        }
+        let json = xcr_gateway::explorer::explorer_snapshot_json(&custom_seeds);
+        if let Err(e) = std::fs::write(&path, json.as_bytes()) {
+            eprintln!("failed to write {}: {e}", path.display());
+            process::exit(1);
+        }
+        println!("{json}");
+        return;
     }
 
     let listener = TcpListener::bind(&bind_addr).unwrap_or_else(|e| {
