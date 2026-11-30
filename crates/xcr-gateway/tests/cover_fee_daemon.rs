@@ -188,3 +188,65 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
         customer_start.checked_sub(price).unwrap()
     );
 }
+
+#[test]
+fn wallet_opens_the_shops_pay_button_and_pays_it() {
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("pay_button");
+    let d = spawn_daemon("wallet_opens_the_shops_pay_button_and_pays_it", &dir);
+    let node = d.addr;
+    let shop = dir.join("shop.wallet");
+    let customer = dir.join("customer.wallet");
+    let customer_seed = [0xC6; 32];
+    cli_init_wallet(&shop, [0x5E; 32], node).unwrap();
+    cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw = listener.local_addr().unwrap();
+    let shop_path = shop.clone();
+    std::thread::spawn(move || {
+        let _ = serve_live_wallet_gateway(listener, &shop_path, node, "practice".into());
+    });
+
+    // The wallet opens the shop's pay button from its web address.
+    let ctx = PaymentsCtx {
+        seed: Some(customer_seed),
+        node,
+        dir: &dir,
+        network: "practice",
+        now_unix: now(),
+    };
+    let mut view = PaymentsView::default();
+    run(
+        PaymentsAction::OpenPayButton {
+            source: format!("http://{gw}/api/pay-button?amount=2.50&label=Sticker%20pack"),
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap();
+    let opened = view.pay_button.clone().unwrap();
+    assert_eq!(opened.from_host, gw.to_string());
+    let choice = xcr_cli::payments::read_pay_button_choice(&opened.button.actions[0]).unwrap();
+    assert_eq!(choice.amount, Some(Amount::from_chips(250).unwrap()));
+    assert_eq!(choice.memo.as_deref(), Some("Sticker pack"));
+
+    // Paying it is an ordinary send (the apps show their send review first).
+    let shop_start = balance(&shop, node);
+    xcr_cli::cli_send_to_recipient_with_seed(
+        &customer_seed,
+        &choice.recipient,
+        choice.amount.unwrap(),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
+        choice.memo.as_deref().unwrap_or(""),
+        now(),
+        node,
+    )
+    .unwrap();
+    assert_eq!(
+        balance(&shop, node),
+        shop_start.saturating_add(Amount::from_chips(250).unwrap())
+    );
+}

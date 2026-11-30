@@ -2037,13 +2037,13 @@ pub fn serve_live_wallet_gateway_full(
             ("GET", "/api/pay-button") => {
                 let to = query_param(query, "to")
                     .map(percent_decode)
-                    .unwrap_or_else(|| gw.pocket_addr.short_hex());
+                    .unwrap_or_else(|| Hash32(gw.pocket_addr.0).to_hex());
                 let amount = query_param(query, "amount")
                     .map(percent_decode)
                     .unwrap_or_else(|| "5.00".to_owned());
                 let label = query_param(query, "label")
                     .map(percent_decode)
-                    .unwrap_or_else(|| "Credits Instant Action".to_owned());
+                    .unwrap_or_else(|| "Payment".to_owned());
                 (
                     "200 OK",
                     "application/json; charset=utf-8",

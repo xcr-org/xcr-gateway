@@ -482,7 +482,7 @@ pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -
                     .unwrap_or_else(|| "5.00".to_owned());
                 let label = query_param(query, "label")
                     .map(percent_decode)
-                    .unwrap_or_else(|| "Instant XCR Action".to_owned());
+                    .unwrap_or_else(|| "Payment".to_owned());
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
