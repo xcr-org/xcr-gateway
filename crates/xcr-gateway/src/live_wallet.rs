@@ -1695,6 +1695,11 @@ pub fn serve_live_wallet_gateway_full(
     gw.webhook_url = webhook_url;
     gw.webhook_secret = webhook_secret;
     let rendered_wallet_html = gw.rendered_wallet_html.clone();
+    let relay_desk = std::sync::Arc::new(std::sync::Mutex::new(crate::relay::RelayDesk::new(
+        node_addr,
+        Some(wallet_path.with_extension("relay-queue")),
+    )));
+    crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -1712,6 +1717,17 @@ pub fn serve_live_wallet_gateway_full(
         let method = parts.next().unwrap_or("GET");
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
+
+        // Relaying signed payments spends nothing of this gateway's, so anyone may post.
+        if path.starts_with("/api/relay") {
+            let body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            if let Some((status, json)) =
+                crate::relay::handle(&relay_desk, method, path, query, body)
+            {
+                write_http_response(&mut stream, status, "application/json", "", json.as_bytes());
+                continue;
+            }
+        }
 
         if method == "POST"
             && path != "/rpc"
