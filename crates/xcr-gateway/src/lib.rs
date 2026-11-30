@@ -101,7 +101,16 @@ impl GatewayRuntime {
             None,
         );
 
-        let earned_pocket = r0.settlement.payouts[0].1; // ~25.000000 XCR earned via PoNC
+        // The demo wallet holds the largest epoch-0 PoNC reward (at least a quarter of the
+        // emission with four miners). Which miner earns most is hash luck, so the largest is
+        // taken rather than the first.
+        let earned_pocket = r0
+            .settlement
+            .payouts
+            .iter()
+            .map(|&(_, amt, _)| amt)
+            .max()
+            .unwrap_or(Amount::ZERO);
         let mut wallet = CreditWallet::from_master_seed(
             [0x51; 32],
             earned_pocket,
@@ -897,7 +906,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code_pay, 200);
-        assert!(pay_json.contains(r#""accepted":true"#));
+        assert!(pay_json.contains(r#""accepted":true"#), "{pay_json}");
         assert!(pay_json.contains(r#""bulletproof_bytes":672"#));
         assert!(pay_json.contains(r#""fee_endurance":"0.000075 XCR""#));
         assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
