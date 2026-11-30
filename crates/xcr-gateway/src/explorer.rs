@@ -674,7 +674,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   <div class="section">
     <h2>Join the Public Testnet From Any Laptop (Zero Dependencies)</h2>
     <p style="color:var(--muted);font-size:0.88rem">Clone and run a sovereign validator + solo PoNC miner in one command:</p>
-    <pre class="mono">git clone https://github.com/OctoKeights/xcr-credits.git && cd xcr-credits
+    <pre class="mono">git clone https://github.com/xcr-org/xcr-credits.git && cd xcr-credits
 cargo run --release -p xcr-node -- peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
   </div>
 </div>
