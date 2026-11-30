@@ -689,13 +689,12 @@ impl LiveWalletGateway {
         let pocket_kp = xcr_sdk::pocket_keypair(&master_seed);
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
-        let outputs: Vec<StealthOutputRecordV2> = match rpc_call(
+        let outputs: Vec<StealthOutputRecordV2> = match xcr_net::fetch_all_stealth_outputs(
             self.node_addr,
-            &NodeRpcRequest::GetStealthOutputsV2,
             Duration::from_millis(2_500),
         ) {
-            Ok(NodeRpcResponse::StealthOutputsV2 { outputs }) => outputs,
-            _ => match rpc_call(
+            Ok(outputs) => outputs,
+            Err(_) => match rpc_call(
                 self.node_addr,
                 &NodeRpcRequest::GetStealthOutputs,
                 LIVE_RPC_TIMEOUT,
@@ -719,17 +718,28 @@ impl LiveWalletGateway {
         let mut claimed_count = 0usize;
         let mut claimed_sum = Amount::ZERO;
         let mut memos_json = Vec::new();
-        for (one_time_address, _, ephemeral_pub, view_tag, enc_memo, kem_ciphertext) in outputs {
-            if self.scanned_non_mine.contains(&one_time_address) {
-                continue;
-            }
-            let cand = StealthOutput {
-                ephemeral_pub,
-                kem_ciphertext,
-                view_tag,
-                one_time_address,
-            };
-            if let Some(kdf) = stealth_kp.scan_and_open(&cand) {
+        // Check every new output in parallel first, then claim the matches in order.
+        let (fresh, memos): (Vec<StealthOutput>, Vec<Vec<u8>>) = outputs
+            .into_iter()
+            .filter(|o| !self.scanned_non_mine.contains(&o.0))
+            .map(
+                |(one_time_address, _, ephemeral_pub, view_tag, enc_memo, kem_ciphertext)| {
+                    (
+                        StealthOutput {
+                            ephemeral_pub,
+                            kem_ciphertext,
+                            view_tag,
+                            one_time_address,
+                        },
+                        enc_memo,
+                    )
+                },
+            )
+            .unzip();
+        let opened = stealth_kp.scan_and_open_many(&fresh);
+        for ((cand, enc_memo), kdf) in fresh.iter().zip(memos).zip(opened) {
+            let one_time_address = cand.one_time_address;
+            if let Some(kdf) = kdf {
                 let dec_memo = decrypt_stealth_memo(&kdf, &enc_memo);
                 let sig64 = stealth_kp.sign_claim(&one_time_address, &self.pocket_addr);
                 if let Ok(NodeRpcResponse::StealthClaimReceipt {
