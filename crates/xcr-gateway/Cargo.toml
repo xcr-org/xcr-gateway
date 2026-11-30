@@ -19,3 +19,6 @@ xcr-cli = { path = "../xcr-cli" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+xcr-node = { path = "../xcr-node" }

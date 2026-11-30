@@ -46,6 +46,8 @@ use crate::{
 
 const LIVE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const STEALTH_SWEEP_DEBOUNCE: Duration = Duration::from_millis(1_000);
+/// Smallest payment the shop covers the network fee for (0.01 XCR).
+const COVER_FEE_MIN_PAYMENT_BITS: u64 = 10_000;
 
 struct LiveWalletGateway {
     wallet_path: PathBuf,
@@ -1230,6 +1232,62 @@ impl LiveWalletGateway {
         r#"{"paid":false}"#.to_owned()
     }
 
+    /// Covers the network fee of a customer's payment to this shop (`POST /api/cover-fee` with
+    /// an `xcrfeecover1_…` body) and submits it. Only payments to this gateway's own address of
+    /// at least [`COVER_FEE_MIN_PAYMENT_BITS`] are covered, so a covered fee never costs the shop
+    /// more than the payment brings in.
+    fn handle_cover_fee(&mut self, code: &str) -> String {
+        let fail = |e: &str| format!(r#"{{"accepted":false,"error":"{}"}}"#, json_escape(e));
+        let Some(ref seed) = self.unlocked_seed else {
+            return fail("The shop's wallet is locked. Ask the shop to unlock it.");
+        };
+        let seed = *seed.as_bytes();
+        let Some(req) = xcr_sdk::checkout::FeeCoverRequest::from_code(code) else {
+            return fail("That isn't a covered-fee request.");
+        };
+        if req.recipient != self.pocket_addr {
+            return fail("This shop only covers fees for payments to itself.");
+        }
+        if req.amount.bits() < COVER_FEE_MIN_PAYMENT_BITS {
+            return fail("This shop covers fees for payments of 0.01 XCR or more.");
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match xcr_cli::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
+            Ok(msg) => {
+                let memo = if req.invoice.is_empty() {
+                    String::from("fee covered")
+                } else {
+                    format!("{} (fee covered)", req.invoice)
+                };
+                EncryptedActivityLog::append_and_persist(
+                    &self.wallet_path.with_extension("history"),
+                    &seed,
+                    "received",
+                    req.amount,
+                    req.payer().short_hex(),
+                    memo.as_str(),
+                );
+                if let Some(ref wh_url) = self.webhook_url {
+                    let (u, sec, amt) = (wh_url.clone(), self.webhook_secret.clone(), req.amount);
+                    let from = req.payer().short_hex();
+                    std::thread::spawn(move || {
+                        let _ = dispatch_signed_webhook(&u, &sec, amt, &from, &memo);
+                    });
+                }
+                format!(
+                    r#"{{"accepted":true,"message":"{}","amount":"{}","tx":"{}"}}"#,
+                    json_escape(&msg),
+                    req.amount.format_symbolic(),
+                    req.spend_id()
+                )
+            }
+            Err(e) => fail(&e),
+        }
+    }
+
     fn resolve_pocket_target(&self, s: &str) -> Option<Address> {
         let t = s.trim();
         if t.len() == 64
@@ -1566,6 +1624,20 @@ fn write_plain_seed_file(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
     fs::write(path, out)
 }
 
+/// The `Host:` header of a raw HTTP request, if it's a plain host or host:port.
+fn request_host(raw_http: &str) -> Option<String> {
+    let head = raw_http.split("\r\n\r\n").next()?;
+    head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        let v = v.trim();
+        (k.trim().eq_ignore_ascii_case("host")
+            && !v.is_empty()
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)))
+        .then(|| v.to_owned())
+    })
+}
+
 fn parse_amount_or_chips(query: &str, default_chips: u64) -> Amount {
     if let Some(amt_str) = query_param(query, "amount") {
         let dec = percent_decode(amt_str);
@@ -1868,6 +1940,17 @@ pub fn serve_live_wallet_gateway_full(
                     Cow::Owned(gw.handle_session_issue(amt)),
                 )
             }
+            ("POST", "/api/cover-fee") => {
+                let body = req_text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.trim())
+                    .unwrap_or("");
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_cover_fee(body)),
+                )
+            }
             ("POST", "/api/token/issue") => {
                 let t = query_param(query, "ticker")
                     .map(percent_decode)
@@ -1920,11 +2003,26 @@ pub fn serve_live_wallet_gateway_full(
                 let memo = query_param(query, "memo")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let req = PaymentRequestUri::new(gw.stealth_meta.to_uri())
+                // `cover=1`: the shop pays the customer's network fee. Covered payments go to
+                // the shop's public address (in full, never a short prefix), and the link says
+                // where the wallet sends the signed payment.
+                let cover = query_param(query, "cover").is_some_and(|v| v == "1");
+                let target = if cover {
+                    Hash32(gw.pocket_addr.0).to_hex()
+                } else {
+                    gw.stealth_meta.to_uri()
+                };
+                let req = PaymentRequestUri::new(target)
                     .with_amount(amount)
                     .with_invoice(inv.clone())
                     .with_memo(memo);
-                let uri = req.to_uri();
+                let uri = match request_host(&req_text) {
+                    Some(host) if cover => xcr_sdk::checkout::with_fee_cover(
+                        &req.to_uri(),
+                        &format!("http://{host}/api/cover-fee"),
+                    ),
+                    _ => req.to_uri(),
+                };
                 (
                     "200 OK",
                     "application/json",
@@ -1939,13 +2037,13 @@ pub fn serve_live_wallet_gateway_full(
             ("GET", "/api/pay-button") => {
                 let to = query_param(query, "to")
                     .map(percent_decode)
-                    .unwrap_or_else(|| gw.pocket_addr.short_hex());
+                    .unwrap_or_else(|| Hash32(gw.pocket_addr.0).to_hex());
                 let amount = query_param(query, "amount")
                     .map(percent_decode)
                     .unwrap_or_else(|| "5.00".to_owned());
                 let label = query_param(query, "label")
                     .map(percent_decode)
-                    .unwrap_or_else(|| "Credits Instant Action".to_owned());
+                    .unwrap_or_else(|| "Payment".to_owned());
                 (
                     "200 OK",
                     "application/json; charset=utf-8",

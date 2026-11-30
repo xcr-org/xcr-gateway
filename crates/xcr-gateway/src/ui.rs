@@ -745,7 +745,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
     async function previewPayButton() {
-      const r = await fetch('/api/pay-button?amount=5.00&label=OneClickAction').then(x => x.json());
+      const r = await fetch('/api/pay-button?amount=5.00&label=Coffee').then(x => x.json());
       document.getElementById('poolsBox').value = JSON.stringify(r);
     }
 
