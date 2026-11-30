@@ -1762,6 +1762,39 @@ pub fn serve_live_wallet_gateway_full(
                     Cow::Owned(gw.checkout_status_json(&inv)),
                 )
             }
+            // Proof of reserves (crate::merchant).
+            ("GET", "/api/reserves") => match crate::merchant::reserves_report(&gw.wallet_path) {
+                Some(text) => ("200 OK", "text/plain; charset=utf-8", Cow::Owned(text)),
+                None => (
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    Cow::Borrowed("This shop hasn't published a reserves report."),
+                ),
+            },
+            ("POST", "/api/reserves/publish") => {
+                let label = query_param(query, "label")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let pad = query_param(query, "pad")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let body = req_text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(crate::merchant::handle_reserves_publish(
+                        gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                        &gw.wallet_path,
+                        gw.node_addr,
+                        &label,
+                        pad,
+                        body,
+                    )),
+                )
+            }
             ("GET", "/api/subs") => ("200 OK", "application/json", Cow::Owned(gw.subs_json())),
             ("POST", "/api/subs/add") => {
                 let lbl = query_param(query, "label")

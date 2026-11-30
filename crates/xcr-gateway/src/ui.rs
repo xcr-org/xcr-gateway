@@ -337,6 +337,20 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         </div>
         <textarea id="poolsBox" rows="2" class="mono" placeholder="Original private pool, liquidity pools, reference prices &amp; /api/pay-button"></textarea>
       </div>
+
+      <!-- 19. Proof of reserves -->
+      <div class="card">
+        <h2>19. Private proof of reserves</h2>
+        <span style="color:var(--muted);font-size:12px;">Prove this wallet holds at least what you owe customers without showing any balance or customer. Paste one <span class="mono">customer id,balance</span> per line. Publishing writes <span class="mono">/api/reserves</span> for anyone to check; give each customer their own entry, privately.</span>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="resLabel" placeholder="Report name (your shop or exchange)" style="flex:2" />
+          <input type="number" id="resPad" placeholder="Pad to N entries" min="0" style="flex:1" />
+        </div>
+        <textarea id="resCsv" rows="3" class="mono" placeholder="alice@example,12.50&#10;bob@example,3"></textarea>
+        <button onclick="publishReserves()">Build &amp; publish report</button>
+        <div class="mono" id="resStatus" style="color:var(--green);"></div>
+        <textarea id="resEntries" rows="3" class="mono" readonly placeholder="customer,entry (send each line only to that customer)"></textarea>
+      </div>
     </div>
   </div>
 
@@ -522,6 +536,20 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
           await refresh();
         }
       }, 1500);
+    }
+
+    async function publishReserves() {
+      const label = encodeURIComponent(document.getElementById('resLabel').value);
+      const pad = encodeURIComponent(document.getElementById('resPad').value || '0');
+      const body = document.getElementById('resCsv').value;
+      document.getElementById('resStatus').textContent = 'Building proofs…';
+      const res = await fetch(`/api/reserves/publish?label=${label}&pad=${pad}`, { method: 'POST', headers: { 'X-XCR-Token': CSRF }, body }).then(x => x.json());
+      if (res.accepted) {
+        document.getElementById('resStatus').textContent = `✓ Published: ${res.assets} held covers ${res.customers} customers (${res.leaves} entries). Anyone can check /api/reserves.`;
+        document.getElementById('resEntries').value = 'customer,entry\n' + res.entries.map(e => `${e.customer},${e.entry}`).join('\n');
+      } else {
+        document.getElementById('resStatus').textContent = `Error: ${res.error}`;
+      }
     }
 
     async function mintVoucher() {
