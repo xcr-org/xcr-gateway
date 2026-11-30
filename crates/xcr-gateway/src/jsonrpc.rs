@@ -5,8 +5,8 @@
 //! - `xcr_chainInfo` -> live epoch, supply, burned fees, active miners, and WAL state root
 //! - `xcr_getBalance` -> Pocket balance, nonce, and `<256B` Merkle account proof verification
 //! - `xcr_getMerkleProof` -> raw hex Merkle branch + authenticated root
-//! - `xcr_supplyAudit` -> Cardano-style formal supply & contract conservation audit
-//! - `xcr_getAssets` -> native bearer multi-asset registry & balances
+//! - `xcr_supplyCheck` -> supply check: every coin and token accounted for
+//! - `xcr_getTokens` -> native bearer multi-asset registry & balances
 //! - `xcr_simulateScript` -> deterministic `CredScript` pre-flight simulator (`0` fees)
 
 use std::fmt::Write as _;
@@ -115,7 +115,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
             }
         }
 
-        "xcr_supplyAudit" => match rpc_call(
+        "xcr_supplyCheck" => match rpc_call(
             primary_node,
             &NodeRpcRequest::GetSupplyAndContractsSummary,
             timeout,
@@ -128,12 +128,12 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                 total_burned,
                 delta_conserved,
                 open_script_vaults,
-                campaigns,
+                group_pledges,
             }) => {
-                let mut out = String::with_capacity(280 + campaigns.len() * 160);
+                let mut out = String::with_capacity(280 + group_pledges.len() * 160);
                 let _ = write!(
                     out,
-                    r#"{{"pockets_total":"{}","stealth_utxos_total":"{}","locked_contracts_total":"{}","circulating_supply":"{}","total_burned":"{}","delta_conservation_verified":{},"open_script_vaults":{},"campaigns":["#,
+                    r#"{{"pockets_total":"{}","stealth_utxos_total":"{}","locked_contracts_total":"{}","circulating_supply":"{}","total_burned":"{}","delta_conservation_verified":{},"open_script_vaults":{},"group_pledges":["#,
                     pockets_total.format_symbolic(),
                     stealth_utxos_total.format_symbolic(),
                     locked_contracts_total.format_symbolic(),
@@ -142,13 +142,13 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     delta_conserved,
                     open_script_vaults,
                 );
-                for (i, (cid, title, pl, goal, dl, st)) in campaigns.iter().enumerate() {
+                for (i, (cid, title, pl, goal, dl, st)) in group_pledges.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
                     let _ = write!(
                         out,
-                        r#"{{"campaign_id":"{}","title":"{}","pledged":"{}","goal":"{}","deadline_unix":{},"status":{}}}"#,
+                        r#"{{"group_pledge_id":"{}","title":"{}","pledged":"{}","goal":"{}","deadline_unix":{},"status":{}}}"#,
                         cid,
                         json_escape(title),
                         pl.format_symbolic(),
@@ -163,9 +163,9 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
             _ => rpc_err(&id_val, -32002, "supply audit RPC failed"),
         },
 
-        "xcr_getAssets" => match rpc_call(
+        "xcr_getTokens" => match rpc_call(
             primary_node,
-            &NodeRpcRequest::GetAssetBalances { owner: None },
+            &NodeRpcRequest::GetTokenBalances { owner: None },
             timeout,
         ) {
             Ok(NodeRpcResponse::AssetPortfolio { assets }) => {
@@ -261,10 +261,10 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
 
         "xcr_getOrderbook" => match rpc_call(
             primary_node,
-            &NodeRpcRequest::GetDexOrderbook { asset_id: None },
+            &NodeRpcRequest::GetOrderBook { asset_id: None },
             timeout,
         ) {
-            Ok(NodeRpcResponse::DexOrderbookSnapshot { orders }) => {
+            Ok(NodeRpcResponse::OrderBookSnapshot { orders }) => {
                 let mut out = String::with_capacity(32 + orders.len() * 192);
                 out.push_str(r#"{"orders":["#);
                 for (i, (oid, maker, aid, is_sell, rem, price, esc)) in orders.iter().enumerate() {
@@ -286,32 +286,31 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                 out.push_str("]}");
                 rpc_ok(&id_val, &out)
             }
-            _ => rpc_err(&id_val, -32005, "DEX orderbook RPC failed"),
+            _ => rpc_err(&id_val, -32005, "order book RPC failed"),
         },
 
-        "xcr_getArtifacts" => match rpc_call(
+        "xcr_getDeeds" => match rpc_call(
             primary_node,
-            &NodeRpcRequest::GetArtifactsAndAttestations {
+            &NodeRpcRequest::GetDeedsAndEndorsements {
                 owner_or_subject: None,
                 lane_id: 1,
             },
             timeout,
         ) {
-            Ok(NodeRpcResponse::LaneAndArtifactSnapshot {
-                artifacts,
-                attestations,
+            Ok(NodeRpcResponse::LaneAndDeedSnapshot {
+                deeds,
+                endorsements,
                 ..
             }) => {
-                let mut out =
-                    String::with_capacity(64 + (artifacts.len() + attestations.len()) * 200);
-                out.push_str(r#"{"artifacts":["#);
-                for (i, (aid, iss, own, col, title, chash)) in artifacts.iter().enumerate() {
+                let mut out = String::with_capacity(64 + (deeds.len() + endorsements.len()) * 200);
+                out.push_str(r#"{"deeds":["#);
+                for (i, (aid, iss, own, col, title, chash)) in deeds.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
                     let _ = write!(
                         out,
-                        r#"{{"artifact_id":"{}","issuer":"{}","owner":"{}","collection":"{}","title":"{}","content_hash":"{}"}}"#,
+                        r#"{{"deed_id":"{}","issuer":"{}","owner":"{}","collection":"{}","title":"{}","content_hash":"{}"}}"#,
                         aid,
                         iss.short_hex(),
                         own.short_hex(),
@@ -320,14 +319,14 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                         chash
                     );
                 }
-                out.push_str(r#"],"attestations":["#);
-                for (i, (id, att, sub, sch, comm, exp, rev)) in attestations.iter().enumerate() {
+                out.push_str(r#"],"endorsements":["#);
+                for (i, (id, att, sub, sch, comm, exp, rev)) in endorsements.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
                     let _ = write!(
                         out,
-                        r#"{{"attestation_id":"{}","attester":"{}","subject":"{}","schema":"{}","claim_commitment":"{}","expiry_unix":{},"revoked":{}}}"#,
+                        r#"{{"endorsement_id":"{}","endorser":"{}","subject":"{}","schema":"{}","claim_commitment":"{}","expiry_unix":{},"revoked":{}}}"#,
                         id,
                         att.short_hex(),
                         sub.short_hex(),
@@ -340,42 +339,40 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                 out.push_str("]}");
                 rpc_ok(&id_val, &out)
             }
-            _ => rpc_err(&id_val, -32006, "artifact/attestation RPC failed"),
+            _ => rpc_err(&id_val, -32006, "deed/endorsement RPC failed"),
         },
 
-        "xcr_getGovernance" => {
-            match rpc_call(primary_node, &NodeRpcRequest::GetGovernanceSummary, timeout) {
-                Ok(NodeRpcResponse::GovernanceSnapshot {
-                    proposals,
-                    total_dreps,
-                }) => {
-                    let mut out = String::with_capacity(64 + proposals.len() * 192);
-                    let _ = write!(out, r#"{{"total_dreps":{total_dreps},"proposals":["#);
-                    for (i, (pid, title, pkey, pval, yes_b, no_b, abs_b, dl)) in
-                        proposals.iter().enumerate()
-                    {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        let _ = write!(
-                            out,
-                            r#"{{"proposal_id":"{}","title":"{}","param_key":"{}","param_value":{},"yes_bits":{},"no_bits":{},"abstain_bits":{},"deadline_unix":{}}}"#,
-                            pid,
-                            json_escape(title),
-                            json_escape(pkey),
-                            pval,
-                            yes_b,
-                            no_b,
-                            abs_b,
-                            dl
-                        );
+        "xcr_getPolls" => match rpc_call(primary_node, &NodeRpcRequest::GetPollSummary, timeout) {
+            Ok(NodeRpcResponse::PollSnapshot {
+                polls,
+                total_delegates,
+            }) => {
+                let mut out = String::with_capacity(64 + polls.len() * 192);
+                let _ = write!(out, r#"{{"total_delegates":{total_delegates},"polls":["#);
+                for (i, (pid, title, pkey, pval, yes_b, no_b, abs_b, dl)) in
+                    polls.iter().enumerate()
+                {
+                    if i > 0 {
+                        out.push(',');
                     }
-                    out.push_str("]}");
-                    rpc_ok(&id_val, &out)
+                    let _ = write!(
+                        out,
+                        r#"{{"poll_id":"{}","title":"{}","param_key":"{}","param_value":{},"yes_bits":{},"no_bits":{},"abstain_bits":{},"deadline_unix":{}}}"#,
+                        pid,
+                        json_escape(title),
+                        json_escape(pkey),
+                        pval,
+                        yes_b,
+                        no_b,
+                        abs_b,
+                        dl
+                    );
                 }
-                _ => rpc_err(&id_val, -32007, "governance RPC failed"),
+                out.push_str("]}");
+                rpc_ok(&id_val, &out)
             }
-        }
+            _ => rpc_err(&id_val, -32007, "polls RPC failed"),
+        },
 
         "xcr_getShieldedPool" => {
             let start_index = extract_json_u64(body, "start_index").unwrap_or(0) as u32;
@@ -414,15 +411,11 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
             }
         }
 
-        "xcr_getAmmPools" | "xcr_getOracleFeeds" => {
-            match rpc_call(
-                primary_node,
-                &NodeRpcRequest::GetAmmAndOracleSnapshot,
-                timeout,
-            ) {
-                Ok(NodeRpcResponse::AmmAndOracleSnapshot { pools, feeds }) => {
+        "xcr_getLiquidityPools" | "xcr_getPrices" => {
+            match rpc_call(primary_node, &NodeRpcRequest::GetPoolsAndPrices, timeout) {
+                Ok(NodeRpcResponse::PoolsAndPricesSnapshot { pools, feeds }) => {
                     let mut out = String::with_capacity(64 + (pools.len() + feeds.len()) * 160);
-                    out.push_str(r#"{"amm_pools":["#);
+                    out.push_str(r#"{"liquidity_pools":["#);
                     for (i, (aid, ticker, rxcr, rast, lp)) in pools.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
@@ -437,7 +430,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                             lp
                         );
                     }
-                    out.push_str(r#"],"oracle_feeds":["#);
+                    out.push_str(r#"],"price_feeds":["#);
                     for (i, (fid, med, cnt, ts)) in feeds.iter().enumerate() {
                         if i > 0 {
                             out.push(',');
@@ -456,7 +449,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     out.push_str("]}");
                     rpc_ok(&id_val, &out)
                 }
-                _ => rpc_err(&id_val, -32010, "AMM & Oracle snapshot RPC failed"),
+                _ => rpc_err(&id_val, -32010, "pools and prices RPC failed"),
             }
         }
 
@@ -486,36 +479,36 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     | NodeRpcRequest::CashOrCancelCheck { .. }
                     | NodeRpcRequest::LockScriptVault { .. }
                     | NodeRpcRequest::SpendScriptVault { .. }
-                    | NodeRpcRequest::ExecuteSessionKey { .. }
-                    | NodeRpcRequest::MintNativeAsset { .. }
-                    | NodeRpcRequest::TransferNativeAsset { .. }
-                    | NodeRpcRequest::CreateCampaign { .. }
-                    | NodeRpcRequest::PledgeCampaign { .. }
-                    | NodeRpcRequest::FinalizeCampaign { .. }
-                    | NodeRpcRequest::PlaceDexOrder { .. }
-                    | NodeRpcRequest::CancelDexOrder { .. }
-                    | NodeRpcRequest::BridgedAssetPayment { .. }
-                    | NodeRpcRequest::BabelAssetTransfer { .. }
+                    | NodeRpcRequest::ExecuteLimitedKey { .. }
+                    | NodeRpcRequest::IssueToken { .. }
+                    | NodeRpcRequest::SendToken { .. }
+                    | NodeRpcRequest::CreateGroupPledge { .. }
+                    | NodeRpcRequest::JoinGroupPledge { .. }
+                    | NodeRpcRequest::FinalizeGroupPledge { .. }
+                    | NodeRpcRequest::PlaceOrder { .. }
+                    | NodeRpcRequest::CancelOrder { .. }
+                    | NodeRpcRequest::ConvertingPayment { .. }
+                    | NodeRpcRequest::TokenFeeTransfer { .. }
                     | NodeRpcRequest::RegisterOrTransferHandle { .. }
                     | NodeRpcRequest::ParallelLanePay { .. }
-                    | NodeRpcRequest::ExecuteAtomicBatch { .. }
-                    | NodeRpcRequest::MintOrTransferArtifact { .. }
-                    | NodeRpcRequest::IssueOrRevokeAttestation { .. }
-                    | NodeRpcRequest::GovernanceAction { .. }
-                    | NodeRpcRequest::SetDepositShield { .. }
+                    | NodeRpcRequest::ExecuteBundle { .. }
+                    | NodeRpcRequest::IssueOrTransferDeed { .. }
+                    | NodeRpcRequest::IssueOrRevokeEndorsement { .. }
+                    | NodeRpcRequest::PollAction { .. }
+                    | NodeRpcRequest::SetDepositFilter { .. }
                     | NodeRpcRequest::ShieldDeposit { .. }
                     | NodeRpcRequest::ShieldRingTransfer { .. }
-                    | NodeRpcRequest::AmmLiquidity { .. }
-                    | NodeRpcRequest::HybridSmartSwap { .. }
-                    | NodeRpcRequest::SubmitOracleReport { .. }
-                    | NodeRpcRequest::OracleFiatPayment { .. }
-                    | NodeRpcRequest::BandwidthFreePay { .. }
-                    | NodeRpcRequest::CreateClaimable { .. }
-                    | NodeRpcRequest::SweepOrReclaimClaimable { .. }
-                    | NodeRpcRequest::CreateRedPacket { .. }
-                    | NodeRpcRequest::ClaimOrReclaimRedPacket { .. }
-                    | NodeRpcRequest::ExecuteProofOfBurn { .. }
-                    | NodeRpcRequest::BindOrExecuteRoleProxy { .. }
+                    | NodeRpcRequest::PoolLiquidity { .. }
+                    | NodeRpcRequest::BestPriceSwap { .. }
+                    | NodeRpcRequest::SubmitPriceReport { .. }
+                    | NodeRpcRequest::LocalCurrencyPayment { .. }
+                    | NodeRpcRequest::FreeDailyTransfer { .. }
+                    | NodeRpcRequest::CreateHeldPayment { .. }
+                    | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
+                    | NodeRpcRequest::CreateDrop { .. }
+                    | NodeRpcRequest::ClaimOrReclaimDrop { .. }
+                    | NodeRpcRequest::BurnWithReceipt { .. }
+                    | NodeRpcRequest::BindOrUseRestrictedKey { .. }
             );
             if !is_stateless_user_tx {
                 return rpc_err(

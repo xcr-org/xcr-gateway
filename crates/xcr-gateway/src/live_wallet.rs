@@ -19,10 +19,10 @@ use xcr_crypto::{
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
 use xcr_sdk::{
     AtomicSwapOffer, BearerVoucher, DigitalCheck, EncryptedActivityLog, KeystoreError,
-    LocalHandleBook, NativeAssetMint, PLAIN_WALLET_MAGIC, PayChanVoucher, PaymentRequestUri,
-    QrCode, SessionKeyGrant, ShamirShare, SubscriptionBook, UnsignedColdTransfer, ZeroizingSeed,
+    LimitedKeyGrant, LocalHandleBook, PLAIN_WALLET_MAGIC, PayChanVoucher, PaymentRequestUri,
+    QrCode, ShamirShare, SubscriptionBook, TokenIssue, UnsignedColdTransfer, ZeroizingSeed,
     combine_secret_shamir, decode_mnemonic_24, encode_mnemonic_24, encrypt_wallet_seed,
-    format_blink_action_json, format_well_known_pay_json, generate_htlc_secret, hex_decode_array,
+    format_pay_button_json, format_well_known_pay_json, generate_htlc_secret, hex_decode_array,
     is_encrypted_wallet_bytes, multisig_sign_cold_transfer, open_wallet_bytes, parse_decimal_xcr,
     policy_from_uri, sign_check_cancel, sign_check_cash, sign_htlc_lock, sign_paychan_open,
     split_secret_shamir,
@@ -1507,7 +1507,7 @@ impl LiveWalletGateway {
             .map(|d| d.as_secs())
             .unwrap_or(0)
             .saturating_add(7_200);
-        match SessionKeyGrant::issue(seed.as_bytes(), max_spend, None, exp, ent) {
+        match LimitedKeyGrant::issue(seed.as_bytes(), max_spend, None, exp, ent) {
             Ok(g) => format!(
                 r#"{{"ok":true,"session_id":"{}","uri":"{}"}}"#,
                 g.session_id,
@@ -1522,17 +1522,16 @@ impl LiveWalletGateway {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
         let os_ent = xcr_crypto::os_random_32();
-        let ent = domain_hash("XCR.GW.ASSET.V1", &[&os_ent]).0;
+        let ent = domain_hash("XCR.GW.TOKEN.V1", &[&os_ent]).0;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let Ok(mint) = NativeAssetMint::sign_new(seed.as_bytes(), ticker, supply, 0, fee, salt)
-        else {
+        let Ok(mint) = TokenIssue::sign_new(seed.as_bytes(), ticker, supply, 0, fee, salt) else {
             return r#"{"ok":false,"error":"Invalid ticker or supply"}"#.to_owned();
         };
         match rpc_call(
             self.node_addr,
-            &NodeRpcRequest::MintNativeAsset {
+            &NodeRpcRequest::IssueToken {
                 asset_id: mint.asset_id,
                 issuer: mint.issuer,
                 issuer_pubkey: mint.issuer_pubkey,
@@ -1861,7 +1860,7 @@ pub fn serve_live_wallet_gateway_full(
                     Cow::Owned(gw.handle_check_cash_or_cancel(&u, Amount::ZERO, true)),
                 )
             }
-            ("POST", "/api/session/issue") => {
+            ("POST", "/api/limited-key/issue") => {
                 let amt = parse_amount_or_chips(query, 500);
                 (
                     "200 OK",
@@ -1869,7 +1868,7 @@ pub fn serve_live_wallet_gateway_full(
                     Cow::Owned(gw.handle_session_issue(amt)),
                 )
             }
-            ("POST", "/api/asset/mint") => {
+            ("POST", "/api/token/issue") => {
                 let t = query_param(query, "ticker")
                     .map(percent_decode)
                     .unwrap_or_else(|| "VIP".to_owned());
@@ -1937,7 +1936,7 @@ pub fn serve_live_wallet_gateway_full(
                 )
             }
             ("GET", "/api/state") => ("200 OK", "application/json", Cow::Owned(gw.state_json())),
-            ("GET", "/api/blink") => {
+            ("GET", "/api/pay-button") => {
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_else(|| gw.pocket_addr.short_hex());
@@ -1950,7 +1949,7 @@ pub fn serve_live_wallet_gateway_full(
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
-                    Cow::Owned(format_blink_action_json(&to, &amount, &label)),
+                    Cow::Owned(format_pay_button_json(&to, &amount, &label)),
                 )
             }
             ("GET", "/api/history") => {

@@ -16,7 +16,7 @@ use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, NetworkProfile, VerifiableGenesisBeacon,
 };
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::{QrCode, format_blink_action_json};
+use xcr_sdk::{QrCode, format_pay_button_json};
 use xcr_types::Amount;
 use xcr_zk::{StateInclusionProof, StateLeaf};
 
@@ -473,7 +473,7 @@ pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -
                 }
                 ("200 OK", "application/json; charset=utf-8", paid_json)
             }
-            ("GET", "/api/blink") => {
+            ("GET", "/api/pay-button") => {
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_else(|| "@treasury.xcr".to_owned());
@@ -486,7 +486,7 @@ pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
-                    Cow::Owned(format_blink_action_json(&to, &amount, &label)),
+                    Cow::Owned(format_pay_button_json(&to, &amount, &label)),
                 )
             }
             ("OPTIONS", "/rpc") => ("200 OK", "application/json", Cow::Borrowed("")),

@@ -286,56 +286,56 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         <textarea id="chkBox" rows="2" class="mono" placeholder="xcrcheck1_... (funds stay in Pocket until cashed)"></textarea>
       </div>
 
-      <!-- 13. CredScript Smart Vaults · Session Keys · Native Assets -->
+      <!-- 13. CredScript vaults · Limited keys · Tokens -->
       <div class="card">
-        <h2>13. CredScript · Session Keys · Native Assets</h2>
+        <h2>13. CredScript · Limited keys · Tokens</h2>
         <div style="display:flex;gap:6px;">
-          <button class="sec" style="flex:1" onclick="issueSessionKey()">Issue 5 XCR Session Key</button>
-          <button style="flex:1" onclick="mintNativeAsset()">Mint Native Asset</button>
+          <button class="sec" style="flex:1" onclick="issueLimitedKey()">Issue 5 XCR Limited Key</button>
+          <button style="flex:1" onclick="issueToken()">Issue token</button>
         </div>
-        <textarea id="wave8Box" rows="2" class="mono" placeholder="xcrsk1_... Session Key or Native Bearer Asset ID"></textarea>
+        <textarea id="keysTokensBox" rows="2" class="mono" placeholder="xcrlimitkey1_... Limited Key or Native Bearer Asset ID"></textarea>
       </div>
 
-      <!-- 14. Assurance Crowdfunding & JSON-RPC 2.0 / Supply Audit -->
+      <!-- 14. Group pledges · Supply check · JSON-RPC 2.0 -->
       <div class="card">
-        <h2>14. Crowdfunding · Supply Audit · JSON-RPC 2.0</h2>
+        <h2>14. Group pledges · Supply check · JSON-RPC 2.0</h2>
         <div style="display:flex;gap:6px;">
-          <button class="sec" style="flex:1" onclick="runSupplyAudit()">Run Formal Supply Audit</button>
+          <button class="sec" style="flex:1" onclick="runSupplyCheck()">Run supply check</button>
           <button style="flex:1" onclick="testJsonRpc()">Test POST /rpc</button>
         </div>
-        <textarea id="rpcAuditBox" rows="2" class="mono" placeholder="POST /rpc JSON-RPC 2.0 &amp; Cardano-style conservation audit"></textarea>
+        <textarea id="rpcAuditBox" rows="2" class="mono" placeholder="POST /rpc JSON-RPC 2.0 &amp; supply check"></textarea>
       </div>
 
-      <!-- 15. Native DEX Orderbook · @name.xcr · Babel Fees -->
+      <!-- 15. Order book · @name.xcr handles · fees in tokens -->
       <div class="card">
-        <h2>15. Native DEX · @name.xcr Handles · Babel Fees</h2>
+        <h2>15. Order book · @name.xcr handles · Fees in tokens</h2>
         <div style="display:flex;gap:6px;">
           <input type="text" id="xcrHandleLookup" value="@alice.xcr" style="max-width:120px;" />
           <button class="sec" style="flex:1" onclick="lookupOnchainHandle()">Resolve @name.xcr</button>
-          <button style="flex:1" onclick="loadDexBook()">Orderbook</button>
+          <button style="flex:1" onclick="loadOrderBook()">Orderbook</button>
         </div>
-        <textarea id="dexHandleBox" rows="2" class="mono" placeholder="On-chain @name.xcr resolution &amp; XRPL-style limit orderbook"></textarea>
+        <textarea id="orderHandleBox" rows="2" class="mono" placeholder="On-chain @name.xcr resolution &amp; limit order book"></textarea>
       </div>
 
-      <!-- 16. Voltaire DRep Governance · 1-of-1 Artifacts · EAS -->
+      <!-- 16. Polls · Deeds · Endorsements -->
       <div class="card">
-        <h2>16. Voltaire Governance · Artifacts · Zero-PII EAS</h2>
+        <h2>16. Polls (practice network) · Deeds · Endorsements</h2>
         <div style="display:flex;gap:6px;">
-          <button class="sec" style="flex:1" onclick="loadGovernance()">Governance Tally</button>
-          <button style="flex:1" onclick="loadArtifacts()">Artifacts &amp; EAS</button>
+          <button class="sec" style="flex:1" onclick="loadPolls()">Poll tally</button>
+          <button style="flex:1" onclick="loadDeeds()">Deeds &amp; endorsements</button>
         </div>
-        <textarea id="govArtBox" rows="2" class="mono" placeholder="CIP-1694 Constitutional DRep tallies, 1-of-1 deeds &amp; EAS claims"></textarea>
+        <textarea id="govArtBox" rows="2" class="mono" placeholder="Poll tallies, deeds &amp; endorsements"></textarea>
       </div>
 
-      <!-- 17. Shielded RingCT · AMM Smart Router · Oracles · Blinks -->
+      <!-- 17. Original private pool · liquidity pools · prices · pay buttons -->
       <div class="card">
-        <h2>17. RingCT Shielded Pool · AMM · Oracles · Blinks</h2>
+        <h2>17. Original private pool · Liquidity pools · Prices · Pay buttons</h2>
         <div style="display:flex;gap:6px;">
           <button class="sec" style="flex:1" onclick="loadShieldedPool()">RingCT Pool</button>
-          <button class="sec" style="flex:1" onclick="loadAmmOracles()">AMM &amp; Oracles</button>
-          <button style="flex:1" onclick="previewBlinkCard()">Blink Card</button>
+          <button class="sec" style="flex:1" onclick="loadPoolsAndPrices()">Pools &amp; prices</button>
+          <button style="flex:1" onclick="previewPayButton()">Pay button</button>
         </div>
-        <textarea id="poolsBox" rows="2" class="mono" placeholder="MLSAG RingCT pool, Uniswap x*y=k AMM, median oracles &amp; /api/blink"></textarea>
+        <textarea id="poolsBox" rows="2" class="mono" placeholder="Original private pool, liquidity pools, reference prices &amp; /api/pay-button"></textarea>
       </div>
     </div>
   </div>
@@ -669,21 +669,21 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       showToast(r.message || r.error);
       await refresh();
     }
-    async function issueSessionKey() {
-      const r = await apiPost('/api/session/issue?amount=5.00');
-      document.getElementById('wave8Box').value = r.ok ? r.uri : (r.error || 'Failed');
+    async function issueLimitedKey() {
+      const r = await apiPost('/api/limited-key/issue?amount=5.00');
+      document.getElementById('keysTokensBox').value = r.ok ? r.uri : (r.error || 'Failed');
     }
-    async function mintNativeAsset() {
+    async function issueToken() {
       const t = 'VIP' + Math.floor(100 + Math.random() * 900);
-      const r = await apiPost(`/api/asset/mint?ticker=${t}&supply=1000`);
-      document.getElementById('wave8Box').value = r.ok ? `${t} AssetID=${r.asset_id}` : (r.error || 'Failed');
+      const r = await apiPost(`/api/token/issue?ticker=${t}&supply=1000`);
+      document.getElementById('keysTokensBox').value = r.ok ? `${t} AssetID=${r.asset_id}` : (r.error || 'Failed');
       await refresh();
     }
-    async function runSupplyAudit() {
+    async function runSupplyCheck() {
       const res = await fetch('/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'xcr_supplyAudit' })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'xcr_supplyCheck' })
       }).then(x => x.json());
       document.getElementById('rpcAuditBox').value = JSON.stringify(res.result || res.error);
     }
@@ -702,29 +702,29 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'xcr_resolveName', params: { name: n } })
       }).then(x => x.json());
-      document.getElementById('dexHandleBox').value = JSON.stringify(res.result || res.error);
+      document.getElementById('orderHandleBox').value = JSON.stringify(res.result || res.error);
     }
-    async function loadDexBook() {
+    async function loadOrderBook() {
       const res = await fetch('/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'xcr_getOrderbook' })
       }).then(x => x.json());
-      document.getElementById('dexHandleBox').value = JSON.stringify(res.result || res.error);
+      document.getElementById('orderHandleBox').value = JSON.stringify(res.result || res.error);
     }
-    async function loadGovernance() {
+    async function loadPolls() {
       const res = await fetch('/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'xcr_getGovernance' })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'xcr_getPolls' })
       }).then(x => x.json());
       document.getElementById('govArtBox').value = JSON.stringify(res.result || res.error);
     }
-    async function loadArtifacts() {
+    async function loadDeeds() {
       const res = await fetch('/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'xcr_getArtifacts' })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'xcr_getDeeds' })
       }).then(x => x.json());
       document.getElementById('govArtBox').value = JSON.stringify(res.result || res.error);
     }
@@ -736,16 +736,16 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       }).then(x => x.json());
       document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
-    async function loadAmmOracles() {
+    async function loadPoolsAndPrices() {
       const res = await fetch('/rpc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'xcr_getAmmPools' })
+        body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'xcr_getLiquidityPools' })
       }).then(x => x.json());
       document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
-    async function previewBlinkCard() {
-      const r = await fetch('/api/blink?amount=5.00&label=OneClickAction').then(x => x.json());
+    async function previewPayButton() {
+      const r = await fetch('/api/pay-button?amount=5.00&label=OneClickAction').then(x => x.json());
       document.getElementById('poolsBox').value = JSON.stringify(r);
     }
 
