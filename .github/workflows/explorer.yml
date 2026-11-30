@@ -1,4 +1,4 @@
-# Feeds the static practice-network explorer on GitHub Pages (explorer/index.html).
+# Feeds the practice-network explorer on the network site (web/net/, xcr-credits.net).
 #
 # Every 10 minutes: probe the public validators with `xcr-gateway --snapshot` and publish the
 # result as explorer.json on the `explorer-data` branch, which the page reads. The branch is
