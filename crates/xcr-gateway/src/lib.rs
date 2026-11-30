@@ -284,9 +284,9 @@ impl GatewayRuntime {
                 })?;
 
                 Ok(format!(
-                    r#"{{"accepted":true,"tx_id":"{}","latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","zk_verified":{},"decrypted_invoice":"{}","state_root":"{}"}}"#,
+                    r#"{{"accepted":true,"tx_id":"{}","estimated_latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","zk_verified":{},"decrypted_invoice":"{}","state_root":"{}"}}"#,
                     prepared.transaction.id,
-                    cert.finality_latency_ms,
+                    cert.estimated_latency_ms,
                     bp_wire.len(),
                     cert.fee_split.worker_reward,
                     cert.fee_split.endurance_deposit,
