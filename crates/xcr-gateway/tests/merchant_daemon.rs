@@ -1,6 +1,6 @@
-//! Proof of reserves, end to end on a real daemon: an exchange publishes a report through the
-//! gateway and a customer checks it with the same code Credits Desktop and Credits Mobile run
-//! (`xcr_cli::merchant`).
+//! Receipts, travel-rule details and proof of reserves, end to end on a real
+//! daemon. The customer's side runs the same code as Credits Desktop and Credits Mobile
+//! (`xcr_cli::merchant`); the shop's side is the gateway's checkout and point of sale.
 
 use std::env;
 use std::fs;
@@ -8,13 +8,21 @@ use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
-use xcr_cli::merchant::check_reserves;
-use xcr_cli::{cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::merchant::{
+    MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
+};
+use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
+use xcr_net::NodeRpcResponse;
 use xcr_node::run_node_daemon;
-use xcr_types::Amount;
+use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
+use xcr_sdk::payment_receipts::{
+    TravelRuleData, TravelRuleParty, asks_travel_rule, receipt_key, receipt_url,
+};
+use xcr_types::{Amount, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_MERCHANT_DAEMON_DATADIR";
 
@@ -73,6 +81,13 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+fn balance(wallet: &Path, node: SocketAddr) -> Amount {
+    match cli_get_balance(wallet, node).unwrap().1 {
+        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    }
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,6 +107,213 @@ fn start_gateway(shop: &Path, node: SocketAddr) -> SocketAddr {
 
 fn xcr(s: &str) -> Amount {
     xcr_sdk::parse_decimal_xcr(s).unwrap()
+}
+
+#[test]
+fn shop_gets_the_customers_receipt_through_its_checkout() {
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("receipt");
+    let d = spawn_daemon("shop_gets_the_customers_receipt_through_its_checkout", &dir);
+    let node = d.addr;
+    let shop = dir.join("shop.wallet");
+    let customer = dir.join("customer.wallet");
+    let customer_seed = [0xD1; 32];
+    cli_init_wallet(&shop, [0xD2; 32], node).unwrap();
+    cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let gw = start_gateway(&shop, node);
+
+    // The checkout asks the customer's wallet for a receipt.
+    let (code, body) = http_request(
+        gw,
+        "GET",
+        "/api/invoice-uri?amount=4.95&invoice=POS-21&memo=Coffee&receipt=1",
+    )
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    let link = json_string_field(&body, "uri").unwrap();
+    assert_eq!(receipt_url(&link), Some(format!("http://{gw}/api/receipt")));
+
+    // The customer pays and the wallet posts the receipt.
+    let customer_start = balance(&customer, node);
+    let ctx = MerchantCtx {
+        seed: Some(customer_seed),
+        node,
+        dir: &dir,
+        network: "practice",
+        now_unix: now(),
+    };
+    let mut view = MerchantView::default();
+    let msg = run_merchant(
+        MerchantAction::PayWithReceipt {
+            to: link.clone(),
+            amount: Amount::ZERO,
+            memo: String::new(),
+            travel_rule: None,
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap();
+    assert!(msg.contains("The shop has your receipt"), "{msg}");
+    assert!(view.receipt_code.is_empty());
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let price = xcr("4.95");
+    assert_eq!(
+        balance(&customer, node),
+        customer_start
+            .checked_sub(price.saturating_add(fee))
+            .unwrap()
+    );
+
+    // The checkout sees the payment and its receipt.
+    let mut status = String::new();
+    for _ in 0..10 {
+        status = http_request(gw, "GET", "/api/checkout-status?inv=POS-21")
+            .unwrap()
+            .1;
+        if status.contains(r#""paid":true"#) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert!(status.contains(r#""paid":true"#), "{status}");
+    assert!(status.contains(r#""receipt":true"#), "{status}");
+    assert!(
+        json_string_field(&status, "receipt_id").is_some(),
+        "{status}"
+    );
+
+    // Receipts are for the shop's own terminal only.
+    let (code, _) = http_request(gw, "GET", "/api/receipts").unwrap();
+    assert_eq!(code, 403);
+
+    // A receipt for a payment to someone else is refused, even when sealed to this shop.
+    let (_, key_json) = http_request(gw, "GET", "/api/receipt-key").unwrap();
+    assert!(json_string_field(&key_json, "key").is_some(), "{key_json}");
+    let (code, junk) = wallet_http(
+        "POST",
+        &format!("http://{gw}/api/receipt"),
+        Some("xcrreceipt1_00"),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(json_bool_field(&junk, "accepted"), Some(false), "{junk}");
+}
+
+fn alice(account: &str) -> TravelRuleParty {
+    TravelRuleParty {
+        primary_name: "Citizen".into(),
+        secondary_name: "Alice".into(),
+        account: account.into(),
+        town: "Hobart".into(),
+        country: "AU".into(),
+        ..TravelRuleParty::default()
+    }
+}
+
+#[test]
+fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("travel_rule");
+    let d = spawn_daemon(
+        "exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket",
+        &dir,
+    );
+    let node = d.addr;
+    let exchange = dir.join("exchange.wallet");
+    let customer = dir.join("customer.wallet");
+    let customer_seed = [0xE1; 32];
+    let (exchange_addr, _) = cli_init_wallet(&exchange, [0xE2; 32], node).unwrap();
+    let (customer_addr, _) = cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let gw = start_gateway(&exchange, node);
+
+    // The exchange's deposit link pays its public pocket and asks for travel-rule details.
+    let (_, body) = http_request(
+        gw,
+        "GET",
+        "/api/invoice-uri?pocket=1&receipt=1&tr=1&amount=3&invoice=DEP-88213&vasp=Example%20Exchange",
+    )
+    .unwrap();
+    let link = json_string_field(&body, "uri").unwrap();
+    assert!(asks_travel_rule(&link), "{link}");
+    assert!(receipt_key(&link).is_some(), "{link}");
+
+    let ctx = MerchantCtx {
+        seed: Some(customer_seed),
+        node,
+        dir: &dir,
+        network: "practice",
+        now_unix: now(),
+    };
+    let mut view = MerchantView::default();
+    // Without the details the wallet stops before paying.
+    let start = balance(&customer, node);
+    let refused = run_merchant(
+        MerchantAction::PayWithReceipt {
+            to: link.clone(),
+            amount: Amount::ZERO,
+            memo: String::new(),
+            travel_rule: None,
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap_err();
+    assert!(refused.contains("travel-rule"), "{refused}");
+    assert_eq!(balance(&customer, node), start);
+
+    let details = TravelRuleData {
+        originator: alice(&customer_addr.short_hex()),
+        beneficiary: TravelRuleParty {
+            customer_id: "88213".into(),
+            ..alice("EX-88213")
+        },
+        originating_vasp: String::new(),
+        beneficiary_vasp: String::new(),
+    };
+    let msg = run_merchant(
+        MerchantAction::PayWithReceipt {
+            to: link,
+            amount: Amount::ZERO,
+            memo: String::new(),
+            travel_rule: Some(Box::new(details)),
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap();
+    assert!(msg.contains("The shop has your receipt"), "{msg}");
+    assert_eq!(
+        balance(&customer, node),
+        start.checked_sub(xcr("3")).unwrap()
+    );
+
+    // The exchange's book holds the IVMS101 details, with its name filled in from the link.
+    let exchange_seed = xcr_cli::load_wallet_seed(&exchange).unwrap();
+    let rows = xcr_cli::merchant::ReceiptBook::load(
+        &xcr_gateway::merchant::receipts_path(&exchange),
+        &exchange_seed,
+    )
+    .rows();
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(r.amount, xcr("3"));
+    assert_eq!(r.invoice, "DEP-88213");
+    assert_eq!(r.travel_rule, "Alice Citizen to Example Exchange");
+    assert!(r.ivms101_json.contains(r#""townName":"Hobart""#));
+    assert!(
+        r.ivms101_json
+            .contains(r#""customerIdentification":"88213""#)
+    );
+    assert!(!r.confirmed, "public deposits are matched by the exchange");
+    let _ = exchange_addr;
 }
 
 #[test]

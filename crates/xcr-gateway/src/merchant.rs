@@ -1,6 +1,10 @@
-//! Proof of reserves for the live gateway. The wallet logic is `xcr_cli::merchant`, shared
-//! with the apps.
+//! Receipts, travel-rule details and proof of reserves for the live gateway's
+//! point of sale and checkout. The wallet logic is `xcr_cli::merchant`, shared with the apps.
 //!
+//! - `POST /api/receipt` (body `xcrreceipt1_…`): a customer's wallet hands over its receipt.
+//!   Needs no token: wallets post it straight after paying, like `/api/cover-fee`.
+//! - `GET /api/receipts` (POS token): the receipt book, with travel-rule details as IVMS101 JSON.
+//! - `GET /api/receipt-key`: the private address receipts are sealed to.
 //! - `GET /api/reserves`: the published proof-of-reserves report, for anyone to check.
 //! - `POST /api/reserves/publish?label=…&pad=…` (POS token, body: `customer,balance` lines):
 //!   builds a report proving this wallet's pocket covers the listed balances.
@@ -10,7 +14,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_cli::merchant::build_reserves;
+use xcr_cli::merchant::{ReceiptBook, accept_receipt, build_reserves};
+use xcr_sdk::payment_receipts::with_receipt;
 
 use crate::json_escape;
 
@@ -25,10 +30,111 @@ fn fail(e: &str) -> String {
     format!(r#"{{"accepted":false,"error":"{}"}}"#, json_escape(e))
 }
 
+/// The shop's receipt book, next to its wallet file.
+pub fn receipts_path(wallet: &Path) -> PathBuf {
+    wallet.with_extension("receipts")
+}
+
 /// The published reserves report, next to the wallet file. `xcr-cli reserves-build --out` can
 /// write it too, for lists too long to upload through the browser.
 pub fn reserves_path(wallet: &Path) -> PathBuf {
     wallet.with_extension("reserves")
+}
+
+/// `POST /api/receipt`.
+pub fn handle_receipt_post(
+    seed: Option<&[u8; 32]>,
+    wallet: &Path,
+    node: SocketAddr,
+    code: &str,
+) -> String {
+    let Some(seed) = seed else {
+        return fail("The shop's wallet is locked. Ask the shop to unlock it.");
+    };
+    match accept_receipt(seed, code, &receipts_path(wallet), now(), node) {
+        Ok(row) => format!(
+            r#"{{"accepted":true,"id":"{}","invoice":"{}","amount":"{}","travel_rule":{}}}"#,
+            row.id.to_hex(),
+            json_escape(&row.invoice),
+            row.amount.format_symbolic(),
+            !row.travel_rule.is_empty()
+        ),
+        Err(e) => fail(&e),
+    }
+}
+
+/// `GET /api/receipts`.
+pub fn receipts_json(seed: Option<&[u8; 32]>, wallet: &Path) -> String {
+    let Some(seed) = seed else {
+        return String::from(r#"{"receipts":[],"locked":true}"#);
+    };
+    let rows: Vec<String> = ReceiptBook::load(&receipts_path(wallet), seed)
+        .rows()
+        .iter()
+        .map(|r| {
+            format!(
+                r#"{{"id":"{}","invoice":"{}","amount":"{}","received":"{}","payer":"{}","confirmed":{},"travel_rule":"{}","ivms101":{}}}"#,
+                r.id.to_hex(),
+                json_escape(&r.invoice),
+                r.amount.format_symbolic(),
+                xcr_sdk::format_utc_minute(r.received_unix),
+                r.payer,
+                r.confirmed,
+                json_escape(&r.travel_rule),
+                if r.ivms101_json.is_empty() {
+                    "null"
+                } else {
+                    &r.ivms101_json
+                }
+            )
+        })
+        .collect();
+    format!(r#"{{"receipts":[{}]}}"#, rows.join(","))
+}
+
+/// Checkout-status fields for an invoice that has a receipt: `,"receipt":true,…`.
+pub fn receipt_status_fields(seed: Option<&[u8; 32]>, wallet: &Path, invoice: &str) -> String {
+    let Some(seed) = seed else {
+        return String::new();
+    };
+    match ReceiptBook::load(&receipts_path(wallet), seed).find_invoice(invoice) {
+        Some(rec) => {
+            let row = rec.row();
+            format!(
+                r#","receipt":true,"receipt_id":"{}","travel_rule":{}"#,
+                row.id.to_hex(),
+                !row.travel_rule.is_empty()
+            )
+        }
+        None => String::new(),
+    }
+}
+
+/// Adds receipt parameters to an invoice link when the checkout asks (`receipt=1`). `rkey` is
+/// given for a public-pocket link, which has no private address of its own to seal to.
+pub fn add_receipt_params(
+    uri: String,
+    query_receipt: bool,
+    travel_rule: bool,
+    vasp: &str,
+    host: Option<&str>,
+    rkey: Option<&str>,
+) -> String {
+    let Some(host) = host.filter(|_| query_receipt || travel_rule) else {
+        return uri;
+    };
+    let uri = if vasp.trim().is_empty() {
+        uri
+    } else {
+        let sep = if uri.contains('?') { '&' } else { '?' };
+        format!("{uri}{sep}vasp={}", xcr_sdk::url_encode(vasp.trim()))
+    };
+    with_receipt(
+        &uri,
+        &format!("http://{host}/api/receipt"),
+        rkey,
+        travel_rule,
+    )
 }
 
 /// `GET /api/reserves`: the report, or `None` before one is published.
