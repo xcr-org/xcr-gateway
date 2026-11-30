@@ -1770,7 +1770,7 @@ pub fn serve_live_wallet_gateway_full(
                 }
                 ("200 OK", "application/json", Cow::Owned(status))
             }
-            // Receipts and proof of reserves (crate::merchant).
+            // Receipts, refunds and proof of reserves (crate::merchant).
             ("POST", "/api/receipt") => {
                 let body = req_text
                     .split_once("\r\n\r\n")
@@ -1808,6 +1808,25 @@ pub fn serve_live_wallet_gateway_full(
                         ),
                     )
                 }
+            }
+            ("POST", "/api/refund") => {
+                let id = query_param(query, "id")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let amt = query_param(query, "amount")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(crate::merchant::handle_refund(
+                        gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                        &gw.wallet_path,
+                        gw.node_addr,
+                        &id,
+                        &amt,
+                    )),
+                )
             }
             ("GET", "/api/receipt-key") => {
                 let key = gw.receive_code();

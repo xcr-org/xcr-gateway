@@ -1,4 +1,4 @@
-//! Receipts, travel-rule details and proof of reserves, end to end on a real
+//! Receipts, private refunds, travel-rule details and proof of reserves, end to end on a real
 //! daemon. The customer's side runs the same code as Credits Desktop and Credits Mobile
 //! (`xcr_cli::merchant`); the shop's side is the gateway's checkout and point of sale.
 
@@ -13,7 +13,9 @@ use std::time::Duration;
 use xcr_cli::merchant::{
     MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
 };
-use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::{
+    cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2, cli_shutdown_daemon,
+};
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
 use xcr_net::NodeRpcResponse;
@@ -110,13 +112,16 @@ fn xcr(s: &str) -> Amount {
 }
 
 #[test]
-fn shop_gets_the_customers_receipt_through_its_checkout() {
+fn shop_refunds_a_customer_privately_through_the_receipt() {
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
     }
-    let dir = temp_dir("receipt");
-    let d = spawn_daemon("shop_gets_the_customers_receipt_through_its_checkout", &dir);
+    let dir = temp_dir("refund");
+    let d = spawn_daemon(
+        "shop_refunds_a_customer_privately_through_the_receipt",
+        &dir,
+    );
     let node = d.addr;
     let shop = dir.join("shop.wallet");
     let customer = dir.join("customer.wallet");
@@ -136,7 +141,7 @@ fn shop_gets_the_customers_receipt_through_its_checkout() {
     let link = json_string_field(&body, "uri").unwrap();
     assert_eq!(receipt_url(&link), Some(format!("http://{gw}/api/receipt")));
 
-    // The customer pays and the wallet posts the receipt.
+    // The customer pays with a one-time return address in the receipt.
     let customer_start = balance(&customer, node);
     let ctx = MerchantCtx {
         seed: Some(customer_seed),
@@ -152,6 +157,7 @@ fn shop_gets_the_customers_receipt_through_its_checkout() {
             amount: Amount::ZERO,
             memo: String::new(),
             travel_rule: None,
+            return_address: true,
         },
         &ctx,
         &mut view,
@@ -181,14 +187,57 @@ fn shop_gets_the_customers_receipt_through_its_checkout() {
     }
     assert!(status.contains(r#""paid":true"#), "{status}");
     assert!(status.contains(r#""receipt":true"#), "{status}");
-    assert!(
-        json_string_field(&status, "receipt_id").is_some(),
-        "{status}"
-    );
+    assert!(status.contains(r#""refundable":true"#), "{status}");
+    let receipt_id = json_string_field(&status, "receipt_id").unwrap();
 
     // Receipts are for the shop's own terminal only.
     let (code, _) = http_request(gw, "GET", "/api/receipts").unwrap();
     assert_eq!(code, 403);
+
+    // The shop refunds part of it. Nothing in the request names the customer.
+    let shop_before = balance(&shop, node);
+    let (code, refund) = http_request(
+        gw,
+        "POST",
+        &format!("/api/refund?id={receipt_id}&amount=2.00"),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "{refund}");
+    assert_eq!(json_bool_field(&refund, "accepted"), Some(true), "{refund}");
+    assert_eq!(
+        balance(&shop, node),
+        shop_before
+            .checked_sub(xcr("2").saturating_add(fee))
+            .unwrap()
+    );
+
+    // The customer's ordinary scan finds the refund, labelled with the invoice.
+    let before_scan = balance(&customer, node);
+    let mut found = None;
+    for _ in 0..10 {
+        let (_, hits) = cli_scan_and_claim_stealth_v2(&customer, node, true).unwrap();
+        if let Some(h) = hits.into_iter().find(|h| h.2) {
+            found = Some(h);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let (_, amount, claimed, _, memo) = found.expect("refund found by the customer's scan");
+    assert!(claimed);
+    // Sweeping a private output into the pocket costs its usual small claim fee.
+    assert!(amount <= xcr("2") && amount > xcr("1.999"), "{amount:?}");
+    assert_eq!(memo.as_deref(), Some("Refund: POS-21"));
+    assert_eq!(balance(&customer, node), before_scan.saturating_add(amount));
+
+    // A return address takes one refund.
+    let (_, again) = http_request(
+        gw,
+        "POST",
+        &format!("/api/refund?id={receipt_id}&amount=1.00"),
+    )
+    .unwrap();
+    assert_eq!(json_bool_field(&again, "accepted"), Some(false), "{again}");
+    assert!(again.contains("Already refunded"), "{again}");
 
     // A receipt for a payment to someone else is refused, even when sealed to this shop.
     let (_, key_json) = http_request(gw, "GET", "/api/receipt-key").unwrap();
@@ -261,6 +310,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
             amount: Amount::ZERO,
             memo: String::new(),
             travel_rule: None,
+            return_address: false,
         },
         &ctx,
         &mut view,
@@ -284,6 +334,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
             amount: Amount::ZERO,
             memo: String::new(),
             travel_rule: Some(Box::new(details)),
+            return_address: true,
         },
         &ctx,
         &mut view,
@@ -313,6 +364,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
             .contains(r#""customerIdentification":"88213""#)
     );
     assert!(!r.confirmed, "public deposits are matched by the exchange");
+    assert!(r.can_refund);
     let _ = exchange_addr;
 }
 

@@ -1,9 +1,10 @@
-//! Receipts, travel-rule details and proof of reserves for the live gateway's
+//! Receipts, travel-rule details, private refunds and proof of reserves for the live gateway's
 //! point of sale and checkout. The wallet logic is `xcr_cli::merchant`, shared with the apps.
 //!
 //! - `POST /api/receipt` (body `xcrreceipt1_…`): a customer's wallet hands over its receipt.
 //!   Needs no token: wallets post it straight after paying, like `/api/cover-fee`.
 //! - `GET /api/receipts` (POS token): the receipt book, with travel-rule details as IVMS101 JSON.
+//! - `POST /api/refund?id=…&amount=…` (POS token): refund privately to the receipt's return address.
 //! - `GET /api/receipt-key`: the private address receipts are sealed to.
 //! - `GET /api/reserves`: the published proof-of-reserves report, for anyone to check.
 //! - `POST /api/reserves/publish?label=…&pad=…` (POS token, body: `customer,balance` lines):
@@ -14,7 +15,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_cli::merchant::{ReceiptBook, accept_receipt, build_reserves};
+use xcr_cli::merchant::{
+    ReceiptBook, accept_receipt, build_reserves, parse_receipt_id, refund_receipt,
+};
+use xcr_sdk::parse_decimal_xcr;
 use xcr_sdk::payment_receipts::with_receipt;
 
 use crate::json_escape;
@@ -53,11 +57,12 @@ pub fn handle_receipt_post(
     };
     match accept_receipt(seed, code, &receipts_path(wallet), now(), node) {
         Ok(row) => format!(
-            r#"{{"accepted":true,"id":"{}","invoice":"{}","amount":"{}","travel_rule":{}}}"#,
+            r#"{{"accepted":true,"id":"{}","invoice":"{}","amount":"{}","travel_rule":{},"refundable":{}}}"#,
             row.id.to_hex(),
             json_escape(&row.invoice),
             row.amount.format_symbolic(),
-            !row.travel_rule.is_empty()
+            !row.travel_rule.is_empty(),
+            row.can_refund
         ),
         Err(e) => fail(&e),
     }
@@ -73,13 +78,16 @@ pub fn receipts_json(seed: Option<&[u8; 32]>, wallet: &Path) -> String {
         .iter()
         .map(|r| {
             format!(
-                r#"{{"id":"{}","invoice":"{}","amount":"{}","received":"{}","payer":"{}","confirmed":{},"travel_rule":"{}","ivms101":{}}}"#,
+                r#"{{"id":"{}","invoice":"{}","amount":"{}","received":"{}","payer":"{}","confirmed":{},"refundable":{},"refunded":"{}","refunded_any":{},"travel_rule":"{}","ivms101":{}}}"#,
                 r.id.to_hex(),
                 json_escape(&r.invoice),
                 r.amount.format_symbolic(),
                 xcr_sdk::format_utc_minute(r.received_unix),
                 r.payer,
                 r.confirmed,
+                r.can_refund,
+                r.refunded.format_symbolic(),
+                !r.refunded.is_zero(),
                 json_escape(&r.travel_rule),
                 if r.ivms101_json.is_empty() {
                     "null"
@@ -92,6 +100,29 @@ pub fn receipts_json(seed: Option<&[u8; 32]>, wallet: &Path) -> String {
     format!(r#"{{"receipts":[{}]}}"#, rows.join(","))
 }
 
+/// `POST /api/refund`.
+pub fn handle_refund(
+    seed: Option<&[u8; 32]>,
+    wallet: &Path,
+    node: SocketAddr,
+    id: &str,
+    amount: &str,
+) -> String {
+    let Some(seed) = seed else {
+        return fail("Unlock the wallet first.");
+    };
+    let Some(id) = parse_receipt_id(id) else {
+        return fail("Choose a receipt to refund.");
+    };
+    let Some(amount) = parse_decimal_xcr(amount.trim()) else {
+        return fail("Enter the refund amount, e.g. 4.95.");
+    };
+    match refund_receipt(seed, &receipts_path(wallet), &id, amount, now(), node) {
+        Ok(msg) => format!(r#"{{"accepted":true,"message":"{}"}}"#, json_escape(&msg)),
+        Err(e) => fail(&e),
+    }
+}
+
 /// Checkout-status fields for an invoice that has a receipt: `,"receipt":true,…`.
 pub fn receipt_status_fields(seed: Option<&[u8; 32]>, wallet: &Path, invoice: &str) -> String {
     let Some(seed) = seed else {
@@ -101,8 +132,9 @@ pub fn receipt_status_fields(seed: Option<&[u8; 32]>, wallet: &Path, invoice: &s
         Some(rec) => {
             let row = rec.row();
             format!(
-                r#","receipt":true,"receipt_id":"{}","travel_rule":{}"#,
+                r#","receipt":true,"receipt_id":"{}","refundable":{},"travel_rule":{}"#,
                 row.id.to_hex(),
+                row.can_refund,
                 !row.travel_rule.is_empty()
             )
         }
