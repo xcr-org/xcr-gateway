@@ -335,7 +335,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
           <button class="sec" style="flex:1" onclick="loadAmmOracles()">AMM &amp; Oracles</button>
           <button style="flex:1" onclick="previewBlinkCard()">Blink Card</button>
         </div>
-        <textarea id="wave11Box" rows="2" class="mono" placeholder="MLSAG RingCT pool, Uniswap x*y=k AMM, median oracles &amp; /api/blink"></textarea>
+        <textarea id="poolsBox" rows="2" class="mono" placeholder="MLSAG RingCT pool, Uniswap x*y=k AMM, median oracles &amp; /api/blink"></textarea>
       </div>
     </div>
   </div>
@@ -734,7 +734,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'xcr_getShieldedPool' })
       }).then(x => x.json());
-      document.getElementById('wave11Box').value = JSON.stringify(res.result || res.error);
+      document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
     async function loadAmmOracles() {
       const res = await fetch('/rpc', {
@@ -742,11 +742,11 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'xcr_getAmmPools' })
       }).then(x => x.json());
-      document.getElementById('wave11Box').value = JSON.stringify(res.result || res.error);
+      document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
     async function previewBlinkCard() {
       const r = await fetch('/api/blink?amount=5.00&label=OneClickAction').then(x => x.json());
-      document.getElementById('wave11Box').value = JSON.stringify(r);
+      document.getElementById('poolsBox').value = JSON.stringify(r);
     }
 
     // Background Zero-Click Stealth Auto-Sweep every 4 seconds:
