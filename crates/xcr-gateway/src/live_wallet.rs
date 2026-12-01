@@ -1738,6 +1738,10 @@ pub fn serve_live_wallet_gateway_with_password(
 }
 
 /// Serves the full Browser Wallet, Embeddable Checkout JS, and HMAC-Signed Webhook Merchant Gateway.
+///
+/// With a `webhook_url`, `webhook_secret` must pass [`crate::webhook::check_webhook_secret`]
+/// (not the retired public default, at least 16 characters), or this returns `InvalidInput`
+/// without serving anything.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_live_wallet_gateway_full(
     listener: TcpListener,
@@ -1748,6 +1752,10 @@ pub fn serve_live_wallet_gateway_full(
     webhook_url: Option<String>,
     webhook_secret: String,
 ) -> io::Result<()> {
+    if webhook_url.is_some() {
+        crate::webhook::check_webhook_secret(&webhook_secret)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     let mut gw = LiveWalletGateway::open(wallet_path, initial_password, node_addr, network_label)?;
     gw.webhook_url = webhook_url;
     gw.webhook_secret = webhook_secret;

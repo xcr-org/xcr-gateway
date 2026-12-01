@@ -26,7 +26,10 @@ fn main() {
     let mut wallet_path: Option<PathBuf> = None;
     let mut password_opt: Option<String> = None;
     let mut webhook_url: Option<String> = None;
-    let mut webhook_secret = String::from("whsec_xcr_default");
+    // From `--webhook-secret`, or else `XCR_WEBHOOK_SECRET` (which keeps it out of the process list).
+    let mut webhook_secret: Option<String> = env::var("XCR_WEBHOOK_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut network_label = String::from("Live P2P Mesh");
     let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
     let mut snapshot_path: Option<PathBuf> = None;
@@ -81,7 +84,7 @@ fn main() {
                 i += 2;
             }
             "--webhook-secret" if i + 1 < args.len() => {
-                webhook_secret = args[i + 1].clone();
+                webhook_secret = Some(args[i + 1].clone());
                 i += 2;
             }
             "--explorer" => {
@@ -110,12 +113,35 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--open] [--data-dir PATH] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
         }
     }
+
+    // Webhooks are signed with a secret only the shop knows. There is no default: the old one
+    // was public, so anyone could have forged a "payment received" notification.
+    let webhook_secret = match (&webhook_url, webhook_secret) {
+        (None, s) => s.unwrap_or_default(),
+        (Some(_), None) => {
+            eprintln!(
+                "--webhook needs a secret to sign notifications with. Set --webhook-secret (or XCR_WEBHOOK_SECRET) to a long random value that your server also knows, for example this one, made just now:\n\n    {}\n\nKeep it private and give your server the same value.",
+                xcr_gateway::webhook::generate_webhook_secret()
+            );
+            process::exit(2);
+        }
+        (Some(_), Some(s)) => {
+            if let Err(e) = xcr_gateway::webhook::check_webhook_secret(&s) {
+                eprintln!(
+                    "--webhook-secret: {e}. For example, this one was made just now:\n\n    {}",
+                    xcr_gateway::webhook::generate_webhook_secret()
+                );
+                process::exit(2);
+            }
+            s
+        }
+    };
 
     // One-shot: probe the validators, write the public explorer JSON, exit. Used by the
     // scheduled GitHub Actions job that feeds the static explorer on GitHub Pages.
