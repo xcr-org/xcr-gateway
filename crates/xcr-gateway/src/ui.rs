@@ -328,15 +328,14 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         <textarea id="govArtBox" rows="2" class="mono" placeholder="Poll tallies, deeds &amp; endorsements"></textarea>
       </div>
 
-      <!-- 17. Original private pool · liquidity pools · prices · pay buttons -->
+      <!-- 17. Liquidity pools · prices · pay buttons -->
       <div class="card">
-        <h2>17. Original private pool · Liquidity pools · Prices · Pay buttons</h2>
+        <h2>17. Liquidity pools · Prices · Pay buttons</h2>
         <div style="display:flex;gap:6px;">
-          <button class="sec" style="flex:1" onclick="loadShieldedPool()">RingCT Pool</button>
           <button class="sec" style="flex:1" onclick="loadPoolsAndPrices()">Pools &amp; prices</button>
           <button style="flex:1" onclick="previewPayButton()">Pay button</button>
         </div>
-        <textarea id="poolsBox" rows="2" class="mono" placeholder="Original private pool, liquidity pools, reference prices &amp; /api/pay-button"></textarea>
+        <textarea id="poolsBox" rows="2" class="mono" placeholder="Liquidity pools, reference prices &amp; /api/pay-button"></textarea>
       </div>
 
       <!-- 18. Receipts, private refunds and travel-rule details -->
@@ -833,14 +832,6 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'xcr_getDeeds' })
       }).then(x => x.json());
       document.getElementById('govArtBox').value = JSON.stringify(res.result || res.error);
-    }
-    async function loadShieldedPool() {
-      const res = await fetch('/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'xcr_getShieldedPool' })
-      }).then(x => x.json());
-      document.getElementById('poolsBox').value = JSON.stringify(res.result || res.error);
     }
     async function loadPoolsAndPrices() {
       const res = await fetch('/rpc', {
