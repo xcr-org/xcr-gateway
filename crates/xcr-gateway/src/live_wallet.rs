@@ -1267,7 +1267,7 @@ impl LiveWalletGateway {
                 .entries()
                 .iter()
                 .rev()
-                .find(|e| e.kind == "received" && e.memo.contains(inv))
+                .find(|e| e.kind == "received" && memo_names_reference(&e.memo, inv))
         {
             return format!(
                 r#"{{"paid":true,"amount":"{}","memo":"{}"}}"#,
@@ -1657,6 +1657,17 @@ impl LiveWalletGateway {
             _ => r#"{"ok":false,"error":"Mint RPC failed"}"#.to_owned(),
         }
     }
+}
+
+/// True if a received payment's memo is for order `reference`, exactly: `ORDER-1` never matches
+/// a payment for `ORDER-10`. Wallets write the reference alone, as `<reference>: <memo>` when the
+/// payment request also had a memo (`xcr_sdk::resolve_stealth_target`), and this gateway records
+/// covered-fee payments as `<reference> (fee covered)`.
+fn memo_names_reference(memo: &str, reference: &str) -> bool {
+    !reference.is_empty()
+        && memo.strip_prefix(reference).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(": ") || rest == " (fee covered)"
+        })
 }
 
 fn decode_hex32_gw(s: &str) -> Option<[u8; 32]> {
@@ -2286,4 +2297,31 @@ pub fn serve_live_wallet_gateway_full(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memo_names_reference;
+
+    #[test]
+    fn checkout_status_matches_the_reference_exactly() {
+        assert!(memo_names_reference("ORDER-1", "ORDER-1"));
+        assert!(memo_names_reference("ORDER-1: Coffee", "ORDER-1"));
+        assert!(memo_names_reference("ORDER-1 (fee covered)", "ORDER-1"));
+
+        // The reported bug: a substring match let ORDER-1 see ORDER-10's payment.
+        assert!(!memo_names_reference("ORDER-10", "ORDER-1"));
+        assert!(!memo_names_reference("ORDER-10: Coffee", "ORDER-1"));
+        assert!(!memo_names_reference("ORDER-10 (fee covered)", "ORDER-1"));
+        assert!(!memo_names_reference("RE-ORDER-1", "ORDER-1"));
+        assert!(!memo_names_reference("Coffee for ORDER-1", "ORDER-1"));
+        assert!(!memo_names_reference("ORDER-1", "ORDER-10"));
+        assert!(!memo_names_reference("order-1", "ORDER-1"));
+        assert!(!memo_names_reference(
+            "ORDER-1 (fee covered) extra",
+            "ORDER-1"
+        ));
+        assert!(!memo_names_reference("", ""));
+        assert!(!memo_names_reference("fee covered", ""));
+    }
 }
