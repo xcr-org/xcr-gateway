@@ -21,12 +21,16 @@ fn main() {
     let mut bind_addr = String::from("127.0.0.1:8080");
     let mut data_dir = PathBuf::from("./gateway-data");
     let mut explorer_mode = false;
+    let mut relay_mode = false;
     let mut open_browser = false;
     let mut live_node_addr: Option<SocketAddr> = None;
     let mut wallet_path: Option<PathBuf> = None;
     let mut password_opt: Option<String> = None;
     let mut webhook_url: Option<String> = None;
-    let mut webhook_secret = String::from("whsec_xcr_default");
+    // From `--webhook-secret`, or else `XCR_WEBHOOK_SECRET` (which keeps it out of the process list).
+    let mut webhook_secret: Option<String> = env::var("XCR_WEBHOOK_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty());
     let mut network_label = String::from("Live P2P Mesh");
     let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
     let mut snapshot_path: Option<PathBuf> = None;
@@ -81,8 +85,12 @@ fn main() {
                 i += 2;
             }
             "--webhook-secret" if i + 1 < args.len() => {
-                webhook_secret = args[i + 1].clone();
+                webhook_secret = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--relay" => {
+                relay_mode = true;
+                i += 1;
             }
             "--explorer" => {
                 explorer_mode = true;
@@ -110,12 +118,33 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--open] [--data-dir PATH] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
         }
     }
+
+    // Webhooks are signed with a secret only the shop knows. There is no default: the old one
+    // was public, so anyone could have forged a "payment received" notification. No secret is
+    // ever printed: terminal output often ends up in service logs.
+    const MAKE_ONE: &str = "Use a long random value that your server also knows, for example the output of `openssl rand -hex 32`, and keep it private.";
+    let webhook_secret = match (&webhook_url, webhook_secret) {
+        (None, s) => s.unwrap_or_default(),
+        (Some(_), None) => {
+            eprintln!(
+                "--webhook needs a secret to sign notifications with. Set --webhook-secret or XCR_WEBHOOK_SECRET. {MAKE_ONE}"
+            );
+            process::exit(2);
+        }
+        (Some(_), Some(s)) => {
+            if let Err(e) = xcr_gateway::webhook::check_webhook_secret(&s) {
+                eprintln!("--webhook-secret: {e}. {MAKE_ONE}");
+                process::exit(2);
+            }
+            s
+        }
+    };
 
     // One-shot: probe the validators, write the public explorer JSON, exit. Used by the
     // scheduled GitHub Actions job that feeds the static explorer on GitHub Pages.
@@ -140,6 +169,21 @@ fn main() {
     });
     let actual = listener.local_addr().unwrap();
     let browser_url = format!("http://{actual}");
+
+    if relay_mode {
+        let target_node =
+            live_node_addr.unwrap_or_else(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
+        println!("==========================================================================");
+        println!("  Credits (∀ / XCR) — Payment relay");
+        println!("  Passes signed payments on to : {target_node}");
+        println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
+        println!("==========================================================================");
+        if let Err(err) = xcr_gateway::relay::serve_relay(listener, target_node, &data_dir) {
+            eprintln!("relay error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
 
     if explorer_mode {
         if custom_seeds.is_empty() {

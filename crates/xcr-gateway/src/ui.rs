@@ -649,10 +649,18 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function revealBackup() {
-      const res = await fetch('/api/backup').then(x => x.json());
+      const pw = document.getElementById('walletPass').value;
+      const res = await fetch('/api/backup', {
+        method: 'POST',
+        headers: { 'X-XCR-Token': CSRF, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'password=' + encodeURIComponent(pw),
+      }).then(x => x.json());
+      document.getElementById('walletPass').value = '';
       if (res.words) {
         document.getElementById('backupBox').value = res.words;
         document.getElementById('backupStatus').textContent = 'Write these 24 words on paper (never share online).';
+      } else if (res.password_required) {
+        document.getElementById('backupStatus').textContent = `${res.error} Type it in the passphrase box, then tap Reveal again.`;
       } else {
         document.getElementById('backupStatus').textContent = res.error || 'Unlock wallet first.';
       }

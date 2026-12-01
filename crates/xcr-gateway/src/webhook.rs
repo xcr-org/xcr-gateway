@@ -89,6 +89,37 @@ pub fn verify_webhook_signature(secret: &str, json_body: &str, header_value: &st
     ct_eq_slice(expected.as_bytes(), header_value.trim().as_bytes())
 }
 
+/// The secret earlier builds signed webhooks with when none was given. It is published in the
+/// source, so anyone could forge a "payment received" notification signed with it: it is refused.
+pub const RETIRED_DEFAULT_WEBHOOK_SECRET: &str = "whsec_xcr_default";
+
+/// The shortest webhook secret accepted.
+pub const MIN_WEBHOOK_SECRET_LEN: usize = 16;
+
+/// A new random webhook secret: `whsec_` and 64 hex digits (256 bits from the OS).
+pub fn generate_webhook_secret() -> String {
+    format!(
+        "whsec_{}",
+        xcr_types::Hash32(xcr_crypto::os_random_32()).to_hex()
+    )
+}
+
+/// Checks a webhook secret is fit to sign notifications: not the retired public default, and at
+/// least [`MIN_WEBHOOK_SECRET_LEN`] characters.
+pub fn check_webhook_secret(secret: &str) -> Result<(), String> {
+    if secret == RETIRED_DEFAULT_WEBHOOK_SECRET {
+        return Err(format!(
+            "the webhook secret `{RETIRED_DEFAULT_WEBHOOK_SECRET}` is public, so anyone could forge a notification with it; choose your own"
+        ));
+    }
+    if secret.chars().count() < MIN_WEBHOOK_SECRET_LEN {
+        return Err(format!(
+            "the webhook secret must be at least {MIN_WEBHOOK_SECRET_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Sends an authenticated HTTP/1.1 `POST` webhook notification to `webhook_url` (`http://host[:port]/path`).
 pub fn dispatch_signed_webhook(
     webhook_url: &str,
@@ -162,6 +193,20 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn public_or_short_webhook_secrets_are_refused() {
+        assert!(check_webhook_secret(RETIRED_DEFAULT_WEBHOOK_SECRET).is_err());
+        assert!(check_webhook_secret("").is_err());
+        assert!(check_webhook_secret("short-secret").is_err());
+        assert!(check_webhook_secret("a long random secret").is_ok());
+
+        let a = generate_webhook_secret();
+        let b = generate_webhook_secret();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), "whsec_".len() + 64);
+        assert!(check_webhook_secret(&a).is_ok());
+    }
 
     #[test]
     fn signed_merchant_webhook_delivers_and_verifies_hmac_over_tcp() {
