@@ -9,6 +9,7 @@ pub mod explorer;
 pub mod jsonrpc;
 pub mod live_wallet;
 pub mod relay;
+pub mod merchant;
 pub mod ui;
 pub mod webhook;
 

@@ -1,0 +1,441 @@
+//! Receipts, private refunds, travel-rule details and proof of reserves, end to end on a real
+//! daemon. The customer's side runs the same code as Credits Desktop and Credits Mobile
+//! (`xcr_cli::merchant`); the shop's side is the gateway's checkout and point of sale.
+
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use xcr_cli::merchant::{
+    MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
+};
+use xcr_cli::{
+    cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2, cli_shutdown_daemon,
+};
+use xcr_gateway::http_request;
+use xcr_gateway::live_wallet::serve_live_wallet_gateway;
+use xcr_net::NodeRpcResponse;
+use xcr_node::run_node_daemon;
+use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
+use xcr_sdk::payment_receipts::{
+    TravelRuleData, TravelRuleParty, asks_travel_rule, receipt_key, receipt_url,
+};
+use xcr_types::{Amount, MIN_BASE_FEE_BITS};
+
+const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_MERCHANT_DAEMON_DATADIR";
+
+struct DaemonGuard {
+    child: Option<Child>,
+    _stdout: Option<BufReader<std::process::ChildStdout>>,
+    addr: SocketAddr,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = cli_shutdown_daemon(self.addr);
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
+    let mut child = Command::new(env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env(CHILD_DAEMON_ENV, data_dir.as_os_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut guard = DaemonGuard {
+        child: Some(child),
+        _stdout: None,
+        addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "daemon exited early"
+        );
+        if let Some(rest) = line.trim().strip_prefix("READY bind=") {
+            guard.addr = rest.split_whitespace().next().unwrap().parse().unwrap();
+            guard._stdout = Some(reader);
+            return guard;
+        }
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = env::temp_dir().join(format!("xcr_gateway_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn balance(wallet: &Path, node: SocketAddr) -> Amount {
+    match cli_get_balance(wallet, node).unwrap().1 {
+        NodeRpcResponse::PocketInfo { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn start_gateway(shop: &Path, node: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw = listener.local_addr().unwrap();
+    let shop_path = shop.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = serve_live_wallet_gateway(listener, &shop_path, node, "practice".into());
+    });
+    gw
+}
+
+fn xcr(s: &str) -> Amount {
+    xcr_sdk::parse_decimal_xcr(s).unwrap()
+}
+
+#[test]
+fn shop_refunds_a_customer_privately_through_the_receipt() {
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("refund");
+    let d = spawn_daemon(
+        "shop_refunds_a_customer_privately_through_the_receipt",
+        &dir,
+    );
+    let node = d.addr;
+    let shop = dir.join("shop.wallet");
+    let customer = dir.join("customer.wallet");
+    let customer_seed = [0xD1; 32];
+    cli_init_wallet(&shop, [0xD2; 32], node).unwrap();
+    cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let gw = start_gateway(&shop, node);
+
+    // The checkout asks the customer's wallet for a receipt.
+    let (code, body) = http_request(
+        gw,
+        "GET",
+        "/api/invoice-uri?amount=4.95&invoice=POS-21&memo=Coffee&receipt=1",
+    )
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    let link = json_string_field(&body, "uri").unwrap();
+    assert_eq!(receipt_url(&link), Some(format!("http://{gw}/api/receipt")));
+
+    // The customer pays with a one-time return address in the receipt.
+    let customer_start = balance(&customer, node);
+    let ctx = MerchantCtx {
+        seed: Some(customer_seed),
+        node,
+        dir: &dir,
+        network: "practice",
+        now_unix: now(),
+    };
+    let mut view = MerchantView::default();
+    let msg = run_merchant(
+        MerchantAction::PayWithReceipt {
+            to: link.clone(),
+            amount: Amount::ZERO,
+            memo: String::new(),
+            travel_rule: None,
+            return_address: true,
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap();
+    assert!(msg.contains("The shop has your receipt"), "{msg}");
+    assert!(view.receipt_code.is_empty());
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let price = xcr("4.95");
+    assert_eq!(
+        balance(&customer, node),
+        customer_start
+            .checked_sub(price.saturating_add(fee))
+            .unwrap()
+    );
+
+    // The checkout sees the payment and its receipt.
+    let mut status = String::new();
+    for _ in 0..10 {
+        status = http_request(gw, "GET", "/api/checkout-status?inv=POS-21")
+            .unwrap()
+            .1;
+        if status.contains(r#""paid":true"#) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert!(status.contains(r#""paid":true"#), "{status}");
+    assert!(status.contains(r#""receipt":true"#), "{status}");
+    assert!(status.contains(r#""refundable":true"#), "{status}");
+    let receipt_id = json_string_field(&status, "receipt_id").unwrap();
+
+    // Receipts are for the shop's own terminal only.
+    let (code, _) = http_request(gw, "GET", "/api/receipts").unwrap();
+    assert_eq!(code, 403);
+
+    // The shop refunds part of it. Nothing in the request names the customer.
+    let shop_before = balance(&shop, node);
+    let (code, refund) = http_request(
+        gw,
+        "POST",
+        &format!("/api/refund?id={receipt_id}&amount=2.00"),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "{refund}");
+    assert_eq!(json_bool_field(&refund, "accepted"), Some(true), "{refund}");
+    assert_eq!(
+        balance(&shop, node),
+        shop_before
+            .checked_sub(xcr("2").saturating_add(fee))
+            .unwrap()
+    );
+
+    // The customer's ordinary scan finds the refund, labelled with the invoice.
+    let before_scan = balance(&customer, node);
+    let mut found = None;
+    for _ in 0..10 {
+        let (_, hits) = cli_scan_and_claim_stealth_v2(&customer, node, true).unwrap();
+        if let Some(h) = hits.into_iter().find(|h| h.2) {
+            found = Some(h);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let (_, amount, claimed, _, memo) = found.expect("refund found by the customer's scan");
+    assert!(claimed);
+    // Sweeping a private output into the pocket costs its usual small claim fee.
+    assert!(amount <= xcr("2") && amount > xcr("1.999"), "{amount:?}");
+    assert_eq!(memo.as_deref(), Some("Refund: POS-21"));
+    assert_eq!(balance(&customer, node), before_scan.saturating_add(amount));
+
+    // A return address takes one refund.
+    let (_, again) = http_request(
+        gw,
+        "POST",
+        &format!("/api/refund?id={receipt_id}&amount=1.00"),
+    )
+    .unwrap();
+    assert_eq!(json_bool_field(&again, "accepted"), Some(false), "{again}");
+    assert!(again.contains("Already refunded"), "{again}");
+
+    // A receipt for a payment to someone else is refused, even when sealed to this shop.
+    let (_, key_json) = http_request(gw, "GET", "/api/receipt-key").unwrap();
+    assert!(json_string_field(&key_json, "key").is_some(), "{key_json}");
+    let (code, junk) = wallet_http(
+        "POST",
+        &format!("http://{gw}/api/receipt"),
+        Some("xcrreceipt1_00"),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(code, 200);
+    assert_eq!(json_bool_field(&junk, "accepted"), Some(false), "{junk}");
+}
+
+fn alice(account: &str) -> TravelRuleParty {
+    TravelRuleParty {
+        primary_name: "Citizen".into(),
+        secondary_name: "Alice".into(),
+        account: account.into(),
+        town: "Hobart".into(),
+        country: "AU".into(),
+        ..TravelRuleParty::default()
+    }
+}
+
+#[test]
+fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("travel_rule");
+    let d = spawn_daemon(
+        "exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket",
+        &dir,
+    );
+    let node = d.addr;
+    let exchange = dir.join("exchange.wallet");
+    let customer = dir.join("customer.wallet");
+    let customer_seed = [0xE1; 32];
+    let (exchange_addr, _) = cli_init_wallet(&exchange, [0xE2; 32], node).unwrap();
+    let (customer_addr, _) = cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let gw = start_gateway(&exchange, node);
+
+    // The exchange's deposit link pays its public pocket and asks for travel-rule details.
+    let (_, body) = http_request(
+        gw,
+        "GET",
+        "/api/invoice-uri?pocket=1&receipt=1&tr=1&amount=3&invoice=DEP-88213&vasp=Example%20Exchange",
+    )
+    .unwrap();
+    let link = json_string_field(&body, "uri").unwrap();
+    assert!(asks_travel_rule(&link), "{link}");
+    assert!(receipt_key(&link).is_some(), "{link}");
+
+    let ctx = MerchantCtx {
+        seed: Some(customer_seed),
+        node,
+        dir: &dir,
+        network: "practice",
+        now_unix: now(),
+    };
+    let mut view = MerchantView::default();
+    // Without the details the wallet stops before paying.
+    let start = balance(&customer, node);
+    let refused = run_merchant(
+        MerchantAction::PayWithReceipt {
+            to: link.clone(),
+            amount: Amount::ZERO,
+            memo: String::new(),
+            travel_rule: None,
+            return_address: false,
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap_err();
+    assert!(refused.contains("travel-rule"), "{refused}");
+    assert_eq!(balance(&customer, node), start);
+
+    let details = TravelRuleData {
+        originator: alice(&customer_addr.short_hex()),
+        beneficiary: TravelRuleParty {
+            customer_id: "88213".into(),
+            ..alice("EX-88213")
+        },
+        originating_vasp: String::new(),
+        beneficiary_vasp: String::new(),
+    };
+    let msg = run_merchant(
+        MerchantAction::PayWithReceipt {
+            to: link,
+            amount: Amount::ZERO,
+            memo: String::new(),
+            travel_rule: Some(Box::new(details)),
+            return_address: true,
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap();
+    assert!(msg.contains("The shop has your receipt"), "{msg}");
+    assert_eq!(
+        balance(&customer, node),
+        start.checked_sub(xcr("3")).unwrap()
+    );
+
+    // The exchange's book holds the IVMS101 details, with its name filled in from the link.
+    let exchange_seed = xcr_cli::load_wallet_seed(&exchange).unwrap();
+    let rows = xcr_cli::merchant::ReceiptBook::load(
+        &xcr_gateway::merchant::receipts_path(&exchange),
+        &exchange_seed,
+    )
+    .rows();
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(r.amount, xcr("3"));
+    assert_eq!(r.invoice, "DEP-88213");
+    assert_eq!(r.travel_rule, "Alice Citizen to Example Exchange");
+    assert!(r.ivms101_json.contains(r#""townName":"Hobart""#));
+    assert!(
+        r.ivms101_json
+            .contains(r#""customerIdentification":"88213""#)
+    );
+    assert!(!r.confirmed, "public deposits are matched by the exchange");
+    assert!(r.can_refund);
+    let _ = exchange_addr;
+}
+
+#[test]
+fn reserves_report_is_checked_against_live_balances() {
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("reserves");
+    let d = spawn_daemon("reserves_report_is_checked_against_live_balances", &dir);
+    let node = d.addr;
+    let exchange = dir.join("exchange.wallet");
+    let exchange_seed = [0xF1; 32];
+    cli_init_wallet(&exchange, exchange_seed, node).unwrap();
+    cli_init_wallet(&dir.join("other.wallet"), [0xF2; 32], node).unwrap();
+    let gw = start_gateway(&exchange, node);
+
+    // Nothing published yet.
+    let (code, _) = http_request(gw, "GET", "/api/reserves").unwrap();
+    assert_eq!(code, 404);
+
+    // The exchange owes 12.5 + 3 XCR and holds 20.
+    let csv = "customer,balance\nalice@example,12.5\nbob@example,3\n";
+    let built = xcr_cli::merchant::build_reserves(
+        "Example Exchange",
+        csv,
+        &[exchange_seed],
+        8,
+        now(),
+        node,
+    )
+    .unwrap();
+    assert_eq!(built.report.leaves.len(), 8);
+    let report_path = xcr_gateway::merchant::reserves_path(&exchange);
+    fs::write(&report_path, built.report.to_text()).unwrap();
+
+    // Anyone checks the published report; Alice checks her own entry.
+    let url = format!("http://{gw}/api/reserves");
+    let alice_entry = &built.entries[0].1;
+    let ok = check_reserves(&url, alice_entry, node).unwrap();
+    assert!(ok.ok, "{}", ok.message);
+    assert_eq!(ok.your_balance, Some(xcr("12.5")));
+    assert_eq!(ok.entries, 8);
+
+    // An exchange that owes more than it holds can't make a report.
+    let short = xcr_cli::merchant::build_reserves(
+        "Example Exchange",
+        "alice,500\n",
+        &[exchange_seed],
+        0,
+        now(),
+        node,
+    );
+    assert!(short.is_err());
+
+    // Moving the reserves out after publishing is caught.
+    let other_addr = xcr_sdk::pocket_keypair(&[0xF2; 32]).address();
+    xcr_cli::cli_free_transfer_with_seed(
+        &exchange_seed,
+        &xcr_types::Hash32(other_addr.0).to_hex(),
+        xcr("10"),
+        now(),
+        node,
+    )
+    .unwrap();
+    let moved = check_reserves(&url, alice_entry, node).unwrap();
+    assert!(!moved.ok);
+    assert!(
+        moved.message.contains("Ask for a fresh report"),
+        "{}",
+        moved.message
+    );
+}
