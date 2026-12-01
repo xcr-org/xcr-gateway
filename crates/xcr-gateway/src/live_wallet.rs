@@ -36,6 +36,7 @@ use xcr_zk::{
     StateLeaf,
 };
 
+use crate::http_guard::{self, Endpoint};
 use crate::jsonrpc::handle_jsonrpc_post;
 use crate::ui::WALLET_AND_POS_HTML;
 use crate::webhook::{EMBED_CHECKOUT_JS, dispatch_signed_webhook};
@@ -1005,6 +1006,51 @@ impl LiveWalletGateway {
         )
     }
 
+    /// The 24 recovery words, for `POST /api/backup`. Being unlocked isn't enough: the request
+    /// must come from the wallet page (`from_wallet_page`: it carried the session token), and if
+    /// the wallet has a password it must be typed again. The password is checked against the
+    /// wallet file, so it works whether the wallet is locked or not.
+    fn handle_backup(&self, from_wallet_page: bool, password: &str) -> (&'static str, String) {
+        let refuse = |status, msg: &str| (status, format!(r#"{{"error":"{}"}}"#, json_escape(msg)));
+        let ask_password = |msg: &str| {
+            (
+                "403 Forbidden",
+                format!(r#"{{"error":"{msg}","password_required":true}}"#),
+            )
+        };
+        let words = |seed: &[u8; 32]| {
+            (
+                "200 OK",
+                format!(r#"{{"words":"{}"}}"#, encode_mnemonic_24(seed)),
+            )
+        };
+        if !from_wallet_page {
+            return refuse(
+                "403 Forbidden",
+                "Only the wallet page can show the recovery words.",
+            );
+        }
+        if !self.encrypted_on_disk {
+            return match self.unlocked_seed {
+                Some(ref seed) => words(seed.as_bytes()),
+                None => refuse("403 Forbidden", "Unlock the wallet first."),
+            };
+        }
+        if password.is_empty() {
+            return ask_password("Type the wallet password to see the recovery words.");
+        }
+        let Ok(raw) = fs::read(&self.wallet_path) else {
+            return refuse(
+                "500 Internal Server Error",
+                "The wallet file can't be read.",
+            );
+        };
+        match open_wallet_bytes(&raw, Some(password)) {
+            Ok(seed) => words(seed.as_bytes()),
+            Err(_) => ask_password("That password isn't right."),
+        }
+    }
+
     fn handle_shamir_split(&self, k: u8, n: u8) -> String {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"unlock wallet first"}"#.to_owned();
@@ -1713,6 +1759,23 @@ pub fn serve_live_wallet_gateway_full(
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
+        let kind = http_guard::endpoint(method, path);
+        let extra_hdrs = http_guard::response_headers(kind);
+        if kind == Endpoint::Wallet
+            && let Some(why) = http_guard::refuse_wallet_request(&req_text)
+        {
+            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                extra_hdrs,
+                body.as_bytes(),
+            );
+            continue;
+        }
+        // `/rpc` is for programs as well as the wallet page, so it takes no session token; the
+        // check above already keeps other sites out of it.
         if method == "POST"
             && path != "/rpc"
             && !check_csrf_request_allowed(&req_text, &gw.csrf_token)
@@ -1722,7 +1785,7 @@ pub fn serve_live_wallet_gateway_full(
                 &mut stream,
                 "403 Forbidden",
                 "application/json",
-                "",
+                extra_hdrs,
                 body.as_bytes(),
             );
             continue;
@@ -1730,7 +1793,6 @@ pub fn serve_live_wallet_gateway_full(
 
         let mut should_shutdown = false;
         let (status, content_type, body): (&str, &str, Cow<'_, str>) = match (method, path) {
-            ("OPTIONS", "/rpc") => ("200 OK", "application/json", Cow::Borrowed("")),
             ("POST", "/rpc") => {
                 let http_body = req_text
                     .split_once("\r\n\r\n")
@@ -2092,21 +2154,23 @@ pub fn serve_live_wallet_gateway_full(
                 "application/json",
                 Cow::Owned(gw.handle_light_verify()),
             ),
-            ("GET", "/api/backup") => match gw.unlocked_seed {
-                Some(ref seed) => (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(format!(
-                        r#"{{"words":"{}"}}"#,
-                        encode_mnemonic_24(seed.as_bytes())
-                    )),
-                ),
-                None => (
-                    "200 OK",
-                    "application/json",
-                    Cow::Borrowed(r#"{"error":"Unlock wallet first to view recovery phrase."}"#),
-                ),
-            },
+            ("POST", "/api/backup") => {
+                let form = req_text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.trim())
+                    .unwrap_or("");
+                let password = query_param(form, "password")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let from_wallet_page = http_guard::has_session_token(&req_text, &gw.csrf_token);
+                let (status, json) = gw.handle_backup(from_wallet_page, &password);
+                (status, "application/json", Cow::Owned(json))
+            }
+            ("GET", "/api/backup") => (
+                "405 Method Not Allowed",
+                "application/json",
+                Cow::Borrowed(crate::BACKUP_NEEDS_POST),
+            ),
             ("POST", "/api/recover") => {
                 let words = query_param(query, "words")
                     .map(percent_decode)
@@ -2209,11 +2273,6 @@ pub fn serve_live_wallet_gateway_full(
             ),
         };
 
-        let extra_hdrs = if method == "GET" {
-            "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
-        } else {
-            "Cache-Control: no-store\r\n"
-        };
         write_http_response(
             &mut stream,
             status,

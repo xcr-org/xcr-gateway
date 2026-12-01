@@ -6,6 +6,7 @@
 //! `MobileLightClient` Merkle proofs, and `PersistentLedger` (`XCRWAL01`) crash-safe storage.
 
 pub mod explorer;
+mod http_guard;
 pub mod jsonrpc;
 pub mod live_wallet;
 pub mod ui;
@@ -32,7 +33,11 @@ use xcr_zk::{
     StateLeaf,
 };
 
+use crate::http_guard::Endpoint;
 use crate::ui::WALLET_AND_POS_HTML;
+
+/// `GET /api/backup` used to answer with the recovery words; now it only says how to ask.
+pub(crate) const BACKUP_NEEDS_POST: &str = r#"{"error":"Recovery words are shown only to the wallet page, with POST /api/backup (and the wallet password, if it has one)."}"#;
 
 struct GatewayRuntime {
     ledger: PersistentLedger,
@@ -443,13 +448,28 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
+        let kind = http_guard::endpoint(method, path);
+        let extra_hdrs = http_guard::response_headers(kind);
+        if kind == Endpoint::Wallet
+            && let Some(why) = http_guard::refuse_wallet_request(&req_text)
+        {
+            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                extra_hdrs,
+                body.as_bytes(),
+            );
+            continue;
+        }
         if method == "POST" && !check_csrf_request_allowed(&req_text, &csrf_token) {
             let body = r#"{"accepted":false,"error":"blocked by CSRF / cross-origin protection"}"#;
             write_http_response(
                 &mut stream,
                 "403 Forbidden",
                 "application/json",
-                "",
+                extra_hdrs,
                 body.as_bytes(),
             );
             continue;
@@ -522,13 +542,24 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
                     )),
                 )
             }
-            ("GET", "/api/backup") => (
+            // The demo wallet has no password; the session token shows the wallet page asked.
+            ("POST", "/api/backup") if http_guard::has_session_token(&req_text, &csrf_token) => (
                 "200 OK",
                 "application/json",
                 Cow::Owned(format!(
                     r#"{{"words":"{}"}}"#,
                     encode_mnemonic_24(&[0x51; 32])
                 )),
+            ),
+            ("POST", "/api/backup") => (
+                "403 Forbidden",
+                "application/json",
+                Cow::Borrowed(r#"{"error":"Only the wallet page can show the recovery words."}"#),
+            ),
+            ("GET", "/api/backup") => (
+                "405 Method Not Allowed",
+                "application/json",
+                Cow::Borrowed(BACKUP_NEEDS_POST),
             ),
             ("GET", "/api/state") => ("200 OK", "application/json", Cow::Owned(rt.state_json())),
             ("GET", "/api/history") => (
@@ -622,12 +653,13 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
             ),
         };
 
-        let cors = if method == "GET" {
-            "Access-Control-Allow-Origin: *\r\n"
-        } else {
-            ""
-        };
-        write_http_response(&mut stream, status, content_type, cors, body.as_bytes());
+        write_http_response(
+            &mut stream,
+            status,
+            content_type,
+            extra_hdrs,
+            body.as_bytes(),
+        );
 
         if should_shutdown {
             return Ok(());
@@ -936,6 +968,32 @@ mod tests {
         let mut evil_resp = String::new();
         evil.read_to_string(&mut evil_resp).unwrap();
         assert!(evil_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Another site can read the shop endpoints but not the wallet's.
+        let cross_site_get = |target: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        for target in ["/", "/api/state", "/api/backup", "/api/history"] {
+            let resp = cross_site_get(target);
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "{target}: {resp}"
+            );
+            assert!(!resp.contains("Access-Control-Allow-Origin"), "{target}");
+        }
+        let shop = cross_site_get("/api/invoice-uri?chips=100&invoice=WEB-1");
+        assert!(shop.starts_with("HTTP/1.1 200 OK"), "{shop}");
+        assert!(shop.contains("Access-Control-Allow-Origin: *"), "{shop}");
 
         let _ = http_request(addr, "POST", "/api/shutdown").unwrap();
         handle.join().unwrap();
