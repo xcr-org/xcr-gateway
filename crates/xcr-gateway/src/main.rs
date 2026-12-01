@@ -21,6 +21,7 @@ fn main() {
     let mut bind_addr = String::from("127.0.0.1:8080");
     let mut data_dir = PathBuf::from("./gateway-data");
     let mut explorer_mode = false;
+    let mut relay_mode = false;
     let mut open_browser = false;
     let mut live_node_addr: Option<SocketAddr> = None;
     let mut wallet_path: Option<PathBuf> = None;
@@ -87,6 +88,10 @@ fn main() {
                 webhook_secret = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--relay" => {
+                relay_mode = true;
+                i += 1;
+            }
             "--explorer" => {
                 explorer_mode = true;
                 i += 1;
@@ -113,7 +118,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
@@ -166,6 +171,21 @@ fn main() {
     });
     let actual = listener.local_addr().unwrap();
     let browser_url = format!("http://{actual}");
+
+    if relay_mode {
+        let target_node =
+            live_node_addr.unwrap_or_else(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
+        println!("==========================================================================");
+        println!("  Credits (∀ / XCR) — Payment relay");
+        println!("  Passes signed payments on to : {target_node}");
+        println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
+        println!("==========================================================================");
+        if let Err(err) = xcr_gateway::relay::serve_relay(listener, target_node, &data_dir) {
+            eprintln!("relay error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
 
     if explorer_mode {
         if custom_seeds.is_empty() {

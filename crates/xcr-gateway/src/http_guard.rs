@@ -7,9 +7,12 @@
 //!
 //! - **Shop endpoints** ([`Endpoint::Shop`]) are meant for customers: the pay-button script, payment
 //!   requests, QR codes, checkout status, the pay button, `/.well-known/xcr-pay.json` and covered
-//!   fees. They show only what a shop already gives its customers, so any site may call them.
-//!   The `GET` ones carry `Access-Control-Allow-Origin: *` so the pay button works on the shop's
-//!   own site. They answer to any `Host`, because a shop may serve them under its own domain.
+//!   fees, plus the relay desk (`POST /api/relay`, `GET /api/relay-status`), which passes on
+//!   payments other people signed and holds no keys. They show only what a shop already gives its
+//!   customers, so any site may call them. The shop's own `GET`s carry
+//!   `Access-Control-Allow-Origin: *` so the pay button works on the shop's own site; the
+//!   others are called by wallet apps and SMS gateways, not browsers, and carry none. They answer
+//!   to any `Host`, because a shop may serve them under its own domain.
 //! - **Wallet endpoints** ([`Endpoint::Wallet`]) are everything else: the wallet page, balances,
 //!   history, contacts, recovery words, sending, and `/rpc`. Only the wallet page itself (same
 //!   origin) and programs that aren't browsers may use them. They never carry a CORS header, a
@@ -43,6 +46,10 @@ pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
         "GET" if SHOP_GETS.contains(&path) => Endpoint::Shop { cors: true },
         // A customer's wallet app (not a browser) posts its signed payment here.
         "POST" if path == "/api/cover-fee" => Endpoint::Shop { cors: false },
+        // The relay desk passes on payments signed elsewhere and spends nothing of the wallet's
+        // (`crate::relay`).
+        "POST" if path == "/api/relay" => Endpoint::Shop { cors: false },
+        "GET" if path == "/api/relay-status" => Endpoint::Shop { cors: false },
         _ => Endpoint::Wallet,
     }
 }
@@ -168,10 +175,16 @@ mod tests {
             assert_eq!(endpoint("GET", p), Endpoint::Shop { cors: true });
             assert_eq!(endpoint("POST", p), Endpoint::Wallet);
         }
-        assert_eq!(
-            endpoint("POST", "/api/cover-fee"),
-            Endpoint::Shop { cors: false }
-        );
+        for (m, p) in [
+            ("POST", "/api/cover-fee"),
+            ("POST", "/api/relay"),
+            ("GET", "/api/relay-status"),
+        ] {
+            assert_eq!(endpoint(m, p), Endpoint::Shop { cors: false }, "{m} {p}");
+        }
+        assert_eq!(endpoint("GET", "/api/relay"), Endpoint::Wallet);
+        assert_eq!(endpoint("POST", "/api/relay-status"), Endpoint::Wallet);
+        assert_eq!(endpoint("POST", "/api/relayx"), Endpoint::Wallet);
         for p in [
             "/",
             "/api/backup",

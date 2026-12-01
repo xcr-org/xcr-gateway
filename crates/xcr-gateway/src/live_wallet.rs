@@ -1760,6 +1760,11 @@ pub fn serve_live_wallet_gateway_full(
     gw.webhook_url = webhook_url;
     gw.webhook_secret = webhook_secret;
     let rendered_wallet_html = gw.rendered_wallet_html.clone();
+    let relay_desk = std::sync::Arc::new(std::sync::Mutex::new(crate::relay::RelayDesk::new(
+        node_addr,
+        Some(wallet_path.with_extension("relay-queue")),
+    )));
+    crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
     for incoming in listener.incoming() {
         let Ok(mut stream) = incoming else {
@@ -1793,8 +1798,25 @@ pub fn serve_live_wallet_gateway_full(
             );
             continue;
         }
+        // Relaying signed payments spends nothing of this gateway's, so anyone may post: the
+        // relay routes are public endpoints (`http_guard::endpoint`), passed by the check above.
+        if path.starts_with("/api/relay") {
+            let body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            if let Some((status, json)) =
+                crate::relay::handle(&relay_desk, method, path, query, body)
+            {
+                write_http_response(
+                    &mut stream,
+                    status,
+                    "application/json",
+                    extra_hdrs,
+                    json.as_bytes(),
+                );
+                continue;
+            }
+        }
         // `/rpc` is for programs as well as the wallet page, so it takes no session token; the
-        // check above already keeps other sites out of it.
+        // wallet check above already keeps other sites out of it.
         if method == "POST"
             && path != "/rpc"
             && !check_csrf_request_allowed(&req_text, &gw.csrf_token)
@@ -1837,10 +1859,116 @@ pub fn serve_live_wallet_gateway_full(
                 let inv = query_param(query, "inv")
                     .map(percent_decode)
                     .unwrap_or_default();
+                let mut status = gw.checkout_status_json(&inv);
+                // Receipts (crate::merchant): say whether the customer's receipt arrived.
+                let extra = crate::merchant::receipt_status_fields(
+                    gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                    &gw.wallet_path,
+                    &inv,
+                );
+                if !extra.is_empty() && status.ends_with('}') {
+                    status.pop();
+                    status.push_str(&extra);
+                    status.push('}');
+                }
+                ("200 OK", "application/json", Cow::Owned(status))
+            }
+            // Receipts, refunds and proof of reserves (crate::merchant).
+            ("POST", "/api/receipt") => {
+                let body = req_text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.trim())
+                    .unwrap_or("");
                 (
                     "200 OK",
                     "application/json",
-                    Cow::Owned(gw.checkout_status_json(&inv)),
+                    Cow::Owned(crate::merchant::handle_receipt_post(
+                        gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                        &gw.wallet_path,
+                        gw.node_addr,
+                        body,
+                    )),
+                )
+            }
+            ("GET", "/api/receipts") => {
+                if check_csrf_request_allowed(&req_text, &gw.csrf_token)
+                    && req_text.to_ascii_lowercase().contains("\r\nx-xcr-token:")
+                {
+                    (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(crate::merchant::receipts_json(
+                            gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                            &gw.wallet_path,
+                        )),
+                    )
+                } else {
+                    (
+                        "403 Forbidden",
+                        "application/json",
+                        Cow::Borrowed(
+                            r#"{"error":"receipts are only shown on the shop's own terminal"}"#,
+                        ),
+                    )
+                }
+            }
+            ("POST", "/api/refund") => {
+                let id = query_param(query, "id")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let amt = query_param(query, "amount")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(crate::merchant::handle_refund(
+                        gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                        &gw.wallet_path,
+                        gw.node_addr,
+                        &id,
+                        &amt,
+                    )),
+                )
+            }
+            ("GET", "/api/receipt-key") => {
+                let key = gw.receive_code();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(format!(r#"{{"key":"{}"}}"#, json_escape(&key))),
+                )
+            }
+            ("GET", "/api/reserves") => match crate::merchant::reserves_report(&gw.wallet_path) {
+                Some(text) => ("200 OK", "text/plain; charset=utf-8", Cow::Owned(text)),
+                None => (
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    Cow::Borrowed("This shop hasn't published a reserves report."),
+                ),
+            },
+            ("POST", "/api/reserves/publish") => {
+                let label = query_param(query, "label")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let pad = query_param(query, "pad")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let body = req_text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(crate::merchant::handle_reserves_publish(
+                        gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
+                        &gw.wallet_path,
+                        gw.node_addr,
+                        &label,
+                        pad,
+                        body,
+                    )),
                 )
             }
             ("GET", "/api/subs") => ("200 OK", "application/json", Cow::Owned(gw.subs_json())),
@@ -2088,7 +2216,9 @@ pub fn serve_live_wallet_gateway_full(
                 // the shop's public address (in full, never a short prefix), and the link says
                 // where the wallet sends the signed payment.
                 let cover = query_param(query, "cover").is_some_and(|v| v == "1");
-                let target = if cover {
+                // `pocket=1`: an exchange's deposit link, paid to its public pocket.
+                let pocket = query_param(query, "pocket").is_some_and(|v| v == "1");
+                let target = if cover || pocket {
                     Hash32(gw.pocket_addr.0).to_hex()
                 } else {
                     gw.stealth_meta.to_uri()
@@ -2104,6 +2234,24 @@ pub fn serve_live_wallet_gateway_full(
                     ),
                     _ => req.to_uri(),
                 };
+                // Receipts (crate::merchant): `receipt=1` asks wallets to post a receipt here,
+                // `tr=1` asks for travel-rule details, `vasp=` names the exchange. A public
+                // pocket has no private address of its own, so the link carries the key.
+                let uri = crate::merchant::add_receipt_params(
+                    uri,
+                    query_param(query, "receipt").is_some_and(|v| v == "1"),
+                    query_param(query, "tr").is_some_and(|v| v == "1"),
+                    &query_param(query, "vasp")
+                        .map(percent_decode)
+                        .unwrap_or_default(),
+                    request_host(&req_text).as_deref(),
+                    if cover || pocket {
+                        Some(gw.receive_code())
+                    } else {
+                        None
+                    }
+                    .as_deref(),
+                );
                 (
                     "200 OK",
                     "application/json",

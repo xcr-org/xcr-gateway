@@ -147,6 +147,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
             <input type="text" id="regMemo" value="Flat White #104" />
           </label>
         </div>
+        <label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="regReceipt" checked style="width:auto;" /> Ask for a receipt (lets you refund privately)</label>
         <button onclick="createPosQr()">Generate Customer Checkout QR &amp; Watch Live</button>
         <div id="regQrWrap" style="display:none;text-align:center;gap:8px;">
           <div class="qr-box"><img id="regQrImg" alt="XCR Payment QR" /></div>
@@ -337,6 +338,33 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
         </div>
         <textarea id="poolsBox" rows="2" class="mono" placeholder="Original private pool, liquidity pools, reference prices &amp; /api/pay-button"></textarea>
       </div>
+
+      <!-- 18. Receipts, private refunds and travel-rule details -->
+      <div class="card">
+        <h2>18. Receipts · Private refunds · Travel rule</h2>
+        <span style="color:var(--muted);font-size:12px;">Customers' wallets send an encrypted receipt straight to this terminal, never on chain. A receipt can carry a one-time return address (refund without learning any address they reuse) and travel-rule (IVMS101) details.</span>
+        <button class="sec" onclick="loadReceipts()">Show receipts</button>
+        <div id="receiptList" style="display:grid;gap:6px;max-height:300px;overflow-y:auto;"></div>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="depositVasp" placeholder="Your exchange's name" style="flex:1" />
+          <button style="flex:1" onclick="makeDepositLink()">Deposit link (asks for travel-rule details)</button>
+        </div>
+        <input type="text" id="depositLinkBox" readonly onclick="this.select()" class="mono" placeholder="xcr:… deposit link" />
+      </div>
+
+      <!-- 19. Proof of reserves -->
+      <div class="card">
+        <h2>19. Private proof of reserves</h2>
+        <span style="color:var(--muted);font-size:12px;">Prove this wallet holds at least what you owe customers without showing any balance or customer. Paste one <span class="mono">customer id,balance</span> per line. Publishing writes <span class="mono">/api/reserves</span> for anyone to check; give each customer their own entry, privately.</span>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="resLabel" placeholder="Report name (your shop or exchange)" style="flex:2" />
+          <input type="number" id="resPad" placeholder="Pad to N entries" min="0" style="flex:1" />
+        </div>
+        <textarea id="resCsv" rows="3" class="mono" placeholder="alice@example,12.50&#10;bob@example,3"></textarea>
+        <button onclick="publishReserves()">Build &amp; publish report</button>
+        <div class="mono" id="resStatus" style="color:var(--green);"></div>
+        <textarea id="resEntries" rows="3" class="mono" readonly placeholder="customer,entry (send each line only to that customer)"></textarea>
+      </div>
     </div>
   </div>
 
@@ -506,7 +534,8 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       const amt = encodeURIComponent(document.getElementById('regAmount').value);
       const memo = encodeURIComponent(document.getElementById('regMemo').value);
       const inv = 'POS-' + Math.floor(1000 + Math.random() * 9000);
-      const r = await fetch(`/api/invoice-uri?amount=${amt}&invoice=${inv}&memo=${memo}`).then(x => x.json());
+      const wantReceipt = document.getElementById('regReceipt').checked ? '&receipt=1' : '';
+      const r = await fetch(`/api/invoice-uri?amount=${amt}&invoice=${inv}&memo=${memo}${wantReceipt}`).then(x => x.json());
       document.getElementById('regQrImg').src = `/api/qr.svg?data=${encodeURIComponent(r.uri)}`;
       document.getElementById('regUriText').textContent = r.uri.slice(0, 52) + '…';
       document.getElementById('regQrWrap').style.display = 'block';
@@ -519,9 +548,78 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
           posWatchTimer = null;
           const note = (sc.memos && sc.memos.length) ? sc.memos.join(' · ') : inv;
           document.getElementById('regStatus').innerHTML = `<div class="paid-banner">✓ PAID &amp; SETTLED: +${sc.amount}<br/><span class="mono">${note}</span></div>`;
+          watchReceipt(inv);
           await refresh();
         }
       }, 1500);
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    async function watchReceipt(inv) {
+      for (let i = 0; i < 10; i++) {
+        const st = await fetch(`/api/checkout-status?inv=${encodeURIComponent(inv)}`).then(x => x.json());
+        if (st.receipt) {
+          const extra = (st.refundable ? ' · refundable privately' : '') + (st.travel_rule ? ' · travel-rule details' : '');
+          document.getElementById('regStatus').insertAdjacentHTML('beforeend', `<div class="mono" style="color:var(--green)">Receipt received${extra}</div>`);
+          return;
+        }
+        await new Promise(r => setTimeout(r, 1500));
+      }
+    }
+
+    async function loadReceipts() {
+      const r = await fetch('/api/receipts', { headers: { 'X-XCR-Token': CSRF } }).then(x => x.json());
+      const box = document.getElementById('receiptList');
+      if (!r.receipts || r.receipts.length === 0) {
+        box.innerHTML = `<span style="color:var(--muted)">${r.locked ? 'Unlock the wallet to see receipts.' : 'No receipts yet.'}</span>`;
+        return;
+      }
+      window.__receipts = r.receipts;
+      box.innerHTML = r.receipts.map((x, i) => `
+        <div class="receipt" style="display:grid;gap:4px;">
+          <div><b>${esc(x.amount)}</b> ${esc(x.invoice || '')} <span style="color:var(--muted)">${esc(x.received)} · from ${esc(x.payer)}${x.confirmed ? ' · confirmed on chain' : ' · match it to your deposit'}</span></div>
+          ${x.travel_rule ? `<div class="mono" style="font-size:12px;">Travel rule: ${esc(x.travel_rule)} <button class="sec" onclick="copyIvms(${i})">Copy IVMS101</button></div>` : ''}
+          ${x.refundable ? `<button onclick="refundReceipt(${i})">Refund privately</button>` : ''}
+          ${x.refundable ? '' : `<span style="color:var(--muted)">${x.refunded_any ? 'Refunded ' + esc(x.refunded) : 'No return address'}</span>`}
+        </div>`).join('');
+    }
+
+    function copyIvms(i) {
+      const json = JSON.stringify(window.__receipts[i].ivms101, null, 2);
+      navigator.clipboard.writeText(json).then(() => showToast('IVMS101 JSON copied'));
+    }
+
+    async function refundReceipt(i) {
+      const x = window.__receipts[i];
+      const amt = prompt(`Refund how much XCR? (paid ${x.amount})`);
+      if (!amt) return;
+      const res = await apiPost(`/api/refund?id=${x.id}&amount=${encodeURIComponent(amt)}`);
+      showToast(res.accepted ? res.message : `Refund failed: ${res.error}`);
+      await loadReceipts();
+      await refresh();
+    }
+
+    async function makeDepositLink() {
+      const vasp = encodeURIComponent(document.getElementById('depositVasp').value);
+      const r = await fetch(`/api/invoice-uri?pocket=1&receipt=1&tr=1&amount=0&vasp=${vasp}`).then(x => x.json());
+      document.getElementById('depositLinkBox').value = r.uri;
+    }
+
+    async function publishReserves() {
+      const label = encodeURIComponent(document.getElementById('resLabel').value);
+      const pad = encodeURIComponent(document.getElementById('resPad').value || '0');
+      const body = document.getElementById('resCsv').value;
+      document.getElementById('resStatus').textContent = 'Building proofs…';
+      const res = await fetch(`/api/reserves/publish?label=${label}&pad=${pad}`, { method: 'POST', headers: { 'X-XCR-Token': CSRF }, body }).then(x => x.json());
+      if (res.accepted) {
+        document.getElementById('resStatus').textContent = `✓ Published: ${res.assets} held covers ${res.customers} customers (${res.leaves} entries). Anyone can check /api/reserves.`;
+        document.getElementById('resEntries').value = 'customer,entry\n' + res.entries.map(e => `${e.customer},${e.entry}`).join('\n');
+      } else {
+        document.getElementById('resStatus').textContent = `Error: ${res.error}`;
+      }
     }
 
     async function mintVoucher() {
