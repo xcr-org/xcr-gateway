@@ -23,3 +23,8 @@ Thumbs.db
 /peer*/
 /.local-secrets/
 /credits-desktop-data/
+
+# egui_kittest scratch images next to snapshots
+**/tests/snapshots/*.old.png
+**/tests/snapshots/*.new.png
+**/tests/snapshots/*.diff.png
