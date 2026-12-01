@@ -1,7 +1,17 @@
-//! **Ethereum-Compatible `JSON-RPC 2.0` Developer Endpoint** (`POST /rpc` + `OPTIONS /rpc`).
+//! **`JSON-RPC 2.0` Developer Endpoint** (`POST /rpc`).
 //!
-//! Enables Python, TypeScript, Go, and Rust integrations in 10 lines of standard HTTP JSON-RPC 2.0
-//! with `Access-Control-Allow-Origin: *` CORS headers:
+//! Lets Python, TypeScript, Go and Rust programs read the chain and submit signed transactions
+//! through the gateway in a few lines of standard HTTP JSON-RPC 2.0.
+//!
+//! `/rpc` is for programs and for the gateway's own wallet page, not for other websites: it sends
+//! no CORS headers, has no `OPTIONS` preflight, and refuses browser requests from other sites and
+//! requests whose `Host` isn't an IP address or `localhost` (see `http_guard`). The gateway runs on
+//! its owner's computer, so opening `/rpc` to every site would let any page learn the owner runs a
+//! wallet and send transactions from the owner's IP address. A program calling from a server or a
+//! script needs no CORS; a website that wants chain data in the browser should call its own
+//! gateway from its own server.
+//!
+//! Methods:
 //! - `xcr_chainInfo` -> live epoch, supply, burned fees, active miners, and WAL state root
 //! - `xcr_getBalance` -> Pocket balance, nonce, and `<256B` Merkle account proof verification
 //! - `xcr_getMerkleProof` -> raw hex Merkle branch + authenticated root
