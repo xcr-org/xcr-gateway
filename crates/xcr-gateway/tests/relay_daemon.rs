@@ -109,6 +109,8 @@ fn post_form(addr: SocketAddr, path: &str, body: &str) -> (u16, String) {
 
 #[test]
 fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
+    // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -123,6 +125,8 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
     let sender_w = dir.join("sender.wallet");
     let shop_w = dir.join("shop.wallet");
     cli_init_wallet(&sender_w, sender_seed, node).unwrap();
+    // The keys come from the wallet's seed on the network the CLI runs for.
+    let sender_seed = xcr_cli::cli_keys_seed(&sender_seed);
     let (shop, _) = cli_init_wallet(&shop_w, [0x72; 32], node).unwrap();
     let shop_start = balance(&shop_w, node);
 

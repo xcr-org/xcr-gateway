@@ -12,6 +12,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use xcr_consensus::NetworkProfile;
 use xcr_crypto::{
     Scalar, StealthKeypair, StealthMetaAddress, StealthOutput, decrypt_stealth_memo,
     derive_stealth_output, domain_hash, encrypt_stealth_memo,
@@ -20,12 +21,12 @@ use xcr_net::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
 use xcr_sdk::{
     AtomicSwapOffer, BearerVoucher, DigitalCheck, EncryptedActivityLog, KeystoreError,
     LimitedKeyGrant, LocalHandleBook, PLAIN_WALLET_MAGIC, PayChanVoucher, PaymentRequestUri,
-    QrCode, ShamirShare, SubscriptionBook, TokenIssue, UnsignedColdTransfer, ZeroizingSeed,
-    combine_secret_shamir, decode_mnemonic_24, encode_mnemonic_24, encrypt_wallet_seed,
-    format_pay_button_json, format_well_known_pay_json, generate_htlc_secret, hex_decode_array,
-    is_encrypted_wallet_bytes, multisig_sign_cold_transfer, open_wallet_bytes, parse_decimal_xcr,
-    policy_from_uri, sign_check_cancel, sign_check_cash, sign_htlc_lock, sign_paychan_open,
-    split_secret_shamir,
+    QrCode, ShamirShare, SubscriptionBook, TokenIssue, UnlockedSeed, UnsignedColdTransfer,
+    ZeroizingSeed, combine_secret_shamir, decode_mnemonic_24, encode_mnemonic_24,
+    encrypt_wallet_seed, format_pay_button_json, format_well_known_pay_json, generate_htlc_secret,
+    hex_decode_array, is_encrypted_wallet_bytes, multisig_sign_cold_transfer, open_wallet_bytes,
+    parse_decimal_xcr, policy_from_uri, sign_check_cancel, sign_check_cash, sign_htlc_lock,
+    sign_paychan_open, split_secret_shamir,
 };
 use xcr_types::{
     Address, Amount, EpochId, FeeSplit, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
@@ -52,7 +53,8 @@ const COVER_FEE_MIN_PAYMENT_BITS: u64 = 10_000;
 
 struct LiveWalletGateway {
     wallet_path: PathBuf,
-    unlocked_seed: Option<ZeroizingSeed>,
+    /// The unlocked wallet; its keys are the ones for `network` ([`UnlockedSeed`]).
+    unlocked_seed: Option<UnlockedSeed>,
     encrypted_on_disk: bool,
     pocket_addr: Address,
     stealth_meta: StealthMetaAddress,
@@ -60,6 +62,8 @@ struct LiveWalletGateway {
     /// Short code of `stealth_meta` once published to the node (`xcrsid1_`).
     published_short_code: Option<String>,
     network_label: String,
+    /// The network this gateway serves, which picks the wallet's keys.
+    network: NetworkProfile,
     vault: VaultState,
     clean_tree: AssociationTree,
     clean_note: BlindedCommitment,
@@ -77,6 +81,7 @@ impl LiveWalletGateway {
         initial_password: Option<&str>,
         node_addr: SocketAddr,
         network_label: String,
+        network: NetworkProfile,
     ) -> io::Result<Self> {
         let csrf_token = generate_csrf_token();
         let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
@@ -90,6 +95,7 @@ impl LiveWalletGateway {
                     encrypted_on_disk,
                     node_addr,
                     network_label,
+                    network,
                     csrf_token,
                     rendered_wallet_html,
                 ),
@@ -102,6 +108,7 @@ impl LiveWalletGateway {
                     published_short_code: None,
                     node_addr,
                     network_label,
+                    network,
                     vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
                     clean_tree: AssociationTree::new(4),
                     clean_note: BlindedCommitment::commit(Amount::ZERO, &[0u8; 32]),
@@ -141,18 +148,21 @@ impl LiveWalletGateway {
                 encrypted_on_disk,
                 node_addr,
                 network_label,
+                network,
                 csrf_token,
                 rendered_wallet_html,
             )
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_unlocked(
         wallet_path: PathBuf,
         seed: ZeroizingSeed,
         encrypted_on_disk: bool,
         node_addr: SocketAddr,
         network_label: String,
+        network: NetworkProfile,
         csrf_token: String,
         rendered_wallet_html: String,
     ) -> io::Result<Self> {
@@ -162,6 +172,7 @@ impl LiveWalletGateway {
                 wallet_path.display()
             );
         }
+        let seed = UnlockedSeed::new(seed, network);
         let sb = seed.as_bytes();
         let pocket_kp = xcr_sdk::pocket_keypair(sb);
         let pocket_addr = pocket_kp.address();
@@ -205,6 +216,7 @@ impl LiveWalletGateway {
             published_short_code: None,
             node_addr,
             network_label,
+            network,
             vault,
             clean_tree,
             clean_note,
@@ -227,7 +239,7 @@ impl LiveWalletGateway {
             let h = domain_hash("XCR.GW.ENC_SALT.V1", &[&os_ent]).0;
             let mut salt = [0u8; 16];
             salt.copy_from_slice(&h[..16]);
-            match encrypt_wallet_seed(current_seed.as_bytes(), password, salt, 1) {
+            match encrypt_wallet_seed(current_seed.master(), password, salt, 1) {
                 Ok(sealed) => {
                     if let Err(e) = fs::write(&self.wallet_path, sealed) {
                         return format!(
@@ -256,6 +268,7 @@ impl LiveWalletGateway {
                         is_encrypted_wallet_bytes(&raw),
                         self.node_addr,
                         self.network_label.clone(),
+                        self.network,
                         self.csrf_token.clone(),
                         self.rendered_wallet_html.clone(),
                     ) {
@@ -993,6 +1006,7 @@ impl LiveWalletGateway {
             false,
             self.node_addr,
             self.network_label.clone(),
+            self.network,
             self.csrf_token.clone(),
             self.rendered_wallet_html.clone(),
         ) {
@@ -1032,7 +1046,7 @@ impl LiveWalletGateway {
         }
         if !self.encrypted_on_disk {
             return match self.unlocked_seed {
-                Some(ref seed) => words(seed.as_bytes()),
+                Some(ref seed) => words(seed.master()),
                 None => refuse("403 Forbidden", "Unlock the wallet first."),
             };
         }
@@ -1057,7 +1071,7 @@ impl LiveWalletGateway {
         };
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.GW.SHAMIR.V1", &[&os_ent]).0;
-        match split_secret_shamir(seed.as_bytes(), k, n, &ent) {
+        match split_secret_shamir(seed.master(), k, n, &ent) {
             Ok(shares) => {
                 let items: Vec<String> = shares
                     .iter()
@@ -1097,6 +1111,7 @@ impl LiveWalletGateway {
                     false,
                     self.node_addr,
                     self.network_label.clone(),
+                    self.network,
                     self.csrf_token.clone(),
                     self.rendered_wallet_html.clone(),
                 ) {
@@ -1708,14 +1723,23 @@ fn parse_amount_or_chips(query: &str, default_chips: u64) -> Amount {
     Amount::from_chips(chips).unwrap_or(Amount::ZERO)
 }
 
-/// Serves the Browser Wallet & Merchant POS Terminal connected to a live UDP `xcr-node`.
+/// Serves the Browser Wallet & Merchant POS Terminal connected to a live UDP `xcr-node` on
+/// `network`, whose keys the wallet uses ([`xcr_sdk::network_seed`]).
 pub fn serve_live_wallet_gateway(
     listener: TcpListener,
     wallet_path: &Path,
     node_addr: SocketAddr,
     network_label: String,
+    network: NetworkProfile,
 ) -> io::Result<()> {
-    serve_live_wallet_gateway_with_password(listener, wallet_path, None, node_addr, network_label)
+    serve_live_wallet_gateway_with_password(
+        listener,
+        wallet_path,
+        None,
+        node_addr,
+        network_label,
+        network,
+    )
 }
 
 /// Serves the Browser Wallet & Merchant POS Terminal with an optional initial `XCRENC01` passphrase.
@@ -1725,6 +1749,7 @@ pub fn serve_live_wallet_gateway_with_password(
     initial_password: Option<&str>,
     node_addr: SocketAddr,
     network_label: String,
+    network: NetworkProfile,
 ) -> io::Result<()> {
     serve_live_wallet_gateway_full(
         listener,
@@ -1732,6 +1757,7 @@ pub fn serve_live_wallet_gateway_with_password(
         initial_password,
         node_addr,
         network_label,
+        network,
         None,
         String::new(),
     )
@@ -1749,6 +1775,7 @@ pub fn serve_live_wallet_gateway_full(
     initial_password: Option<&str>,
     node_addr: SocketAddr,
     network_label: String,
+    network: NetworkProfile,
     webhook_url: Option<String>,
     webhook_secret: String,
 ) -> io::Result<()> {
@@ -1756,7 +1783,13 @@ pub fn serve_live_wallet_gateway_full(
         crate::webhook::check_webhook_secret(&webhook_secret)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
-    let mut gw = LiveWalletGateway::open(wallet_path, initial_password, node_addr, network_label)?;
+    let mut gw = LiveWalletGateway::open(
+        wallet_path,
+        initial_password,
+        node_addr,
+        network_label,
+        network,
+    )?;
     gw.webhook_url = webhook_url;
     gw.webhook_secret = webhook_secret;
     let rendered_wallet_html = gw.rendered_wallet_html.clone();

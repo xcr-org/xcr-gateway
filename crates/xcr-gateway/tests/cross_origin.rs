@@ -77,10 +77,21 @@ fn start(tag: &str, password: Option<&'static str>) -> (SocketAddr, PathBuf) {
     let node = no_node();
     let w = wallet.clone();
     thread::spawn(move || match password {
-        Some(pw) => {
-            serve_live_wallet_gateway_with_password(listener, &w, Some(pw), node, "practice".into())
-        }
-        None => serve_live_wallet_gateway(listener, &w, node, "practice".into()),
+        Some(pw) => serve_live_wallet_gateway_with_password(
+            listener,
+            &w,
+            Some(pw),
+            node,
+            "practice".into(),
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        ),
+        None => serve_live_wallet_gateway(
+            listener,
+            &w,
+            node,
+            "practice".into(),
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        ),
     });
     (addr, dir)
 }

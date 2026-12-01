@@ -32,6 +32,8 @@ fn main() {
         .ok()
         .filter(|s| !s.is_empty());
     let mut network_label = String::from("Live P2P Mesh");
+    // Which network the wallet is on: it picks the wallet's keys (`xcr_sdk::network_seed`).
+    let mut network = xcr_consensus::NetworkProfile::Mainnet;
     let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
     let mut snapshot_path: Option<PathBuf> = None;
 
@@ -58,6 +60,16 @@ fn main() {
                 live_node_addr
                     .get_or_insert_with(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
                 network_label = String::from("Global Public Testnet");
+                network = xcr_consensus::NetworkProfile::TestnetBeta;
+                i += 1;
+            }
+            "--devnet" => {
+                network = xcr_consensus::NetworkProfile::LocalDevnet;
+                network_label = String::from("Local devnet");
+                i += 1;
+            }
+            "--mainnet" => {
+                network = xcr_consensus::NetworkProfile::Mainnet;
                 i += 1;
             }
             "--open" => {
@@ -118,7 +130,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
@@ -207,8 +219,15 @@ fn main() {
     }
 
     if live_node_addr.is_some() || wallet_path.is_some() {
-        let target_node =
-            live_node_addr.unwrap_or_else(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
+        let target_node = live_node_addr.unwrap_or_else(|| match network {
+            xcr_consensus::NetworkProfile::Mainnet => {
+                xcr_consensus::MAINNET_SEED_NODES[0].parse().unwrap()
+            }
+            xcr_consensus::NetworkProfile::TestnetBeta => {
+                xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap()
+            }
+            xcr_consensus::NetworkProfile::LocalDevnet => "127.0.0.1:9500".parse().unwrap(),
+        });
         let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
         println!("==========================================================================");
         println!("  Credits (∀ / XCR) — Live Network Wallet & Merchant POS Terminal");
@@ -225,6 +244,7 @@ fn main() {
             password_opt.as_deref(),
             target_node,
             network_label,
+            network,
             webhook_url,
             webhook_secret,
         ) {

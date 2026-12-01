@@ -102,7 +102,13 @@ fn start_gateway(shop: &Path, node: SocketAddr) -> SocketAddr {
     let gw = listener.local_addr().unwrap();
     let shop_path = shop.to_path_buf();
     std::thread::spawn(move || {
-        let _ = serve_live_wallet_gateway(listener, &shop_path, node, "practice".into());
+        let _ = serve_live_wallet_gateway(
+            listener,
+            &shop_path,
+            node,
+            "practice".into(),
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        );
     });
     gw
 }
@@ -113,6 +119,8 @@ fn xcr(s: &str) -> Amount {
 
 #[test]
 fn shop_refunds_a_customer_privately_through_the_receipt() {
+    // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -128,6 +136,8 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     let customer_seed = [0xD1; 32];
     cli_init_wallet(&shop, [0xD2; 32], node).unwrap();
     cli_init_wallet(&customer, customer_seed, node).unwrap();
+    // The keys come from the wallet's seed on the network the CLI runs for.
+    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let gw = start_gateway(&shop, node);
 
     // The checkout asks the customer's wallet for a receipt.
@@ -266,6 +276,8 @@ fn alice(account: &str) -> TravelRuleParty {
 
 #[test]
 fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
+    // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -281,6 +293,8 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
     let customer_seed = [0xE1; 32];
     let (exchange_addr, _) = cli_init_wallet(&exchange, [0xE2; 32], node).unwrap();
     let (customer_addr, _) = cli_init_wallet(&customer, customer_seed, node).unwrap();
+    // The keys come from the wallet's seed on the network the CLI runs for.
+    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let gw = start_gateway(&exchange, node);
 
     // The exchange's deposit link pays its public pocket and asks for travel-rule details.
@@ -370,6 +384,8 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
 
 #[test]
 fn reserves_report_is_checked_against_live_balances() {
+    // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -380,6 +396,8 @@ fn reserves_report_is_checked_against_live_balances() {
     let exchange = dir.join("exchange.wallet");
     let exchange_seed = [0xF1; 32];
     cli_init_wallet(&exchange, exchange_seed, node).unwrap();
+    // The keys come from the wallet's seed on the network the CLI runs for.
+    let exchange_seed = xcr_cli::cli_keys_seed(&exchange_seed);
     cli_init_wallet(&dir.join("other.wallet"), [0xF2; 32], node).unwrap();
     let gw = start_gateway(&exchange, node);
 
@@ -422,7 +440,7 @@ fn reserves_report_is_checked_against_live_balances() {
     assert!(short.is_err());
 
     // Moving the reserves out after publishing is caught.
-    let other_addr = xcr_sdk::pocket_keypair(&[0xF2; 32]).address();
+    let other_addr = xcr_sdk::pocket_keypair(&xcr_cli::cli_keys_seed(&[0xF2; 32])).address();
     xcr_cli::cli_free_transfer_with_seed(
         &exchange_seed,
         &xcr_types::Hash32(other_addr.0).to_hex(),

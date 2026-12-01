@@ -92,6 +92,8 @@ fn now() -> u64 {
 
 #[test]
 fn shop_covers_the_customers_fee_through_its_checkout_link() {
+    // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -107,13 +109,21 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     let customer_seed = [0xC5; 32];
     let (shop_addr, _) = cli_init_wallet(&shop, [0x5C; 32], node).unwrap();
     cli_init_wallet(&customer, customer_seed, node).unwrap();
+    // The keys come from the wallet's seed on the network the CLI runs for.
+    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let (other_addr, _) = cli_init_wallet(&dir.join("other.wallet"), [0x07; 32], node).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
     let shop_path = shop.clone();
     std::thread::spawn(move || {
-        let _ = serve_live_wallet_gateway(listener, &shop_path, node, "practice".into());
+        let _ = serve_live_wallet_gateway(
+            listener,
+            &shop_path,
+            node,
+            "practice".into(),
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        );
     });
 
     // The shop's checkout hands out a link that offers to cover the fee.
@@ -191,6 +201,8 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
 
 #[test]
 fn wallet_opens_the_shops_pay_button_and_pays_it() {
+    // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
+    xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
         return;
@@ -203,11 +215,19 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     let customer_seed = [0xC6; 32];
     cli_init_wallet(&shop, [0x5E; 32], node).unwrap();
     cli_init_wallet(&customer, customer_seed, node).unwrap();
+    // The keys come from the wallet's seed on the network the CLI runs for.
+    let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
     let shop_path = shop.clone();
     std::thread::spawn(move || {
-        let _ = serve_live_wallet_gateway(listener, &shop_path, node, "practice".into());
+        let _ = serve_live_wallet_gateway(
+            listener,
+            &shop_path,
+            node,
+            "practice".into(),
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        );
     });
 
     // The wallet opens the shop's pay button from its web address.
