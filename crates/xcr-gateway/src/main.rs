@@ -24,6 +24,8 @@ fn main() {
     let mut relay_mode = false;
     let mut open_browser = false;
     let mut live_node_addr: Option<SocketAddr> = None;
+    // `--testnet` alone opens the wallet on the practice network.
+    let mut wallet_mode = false;
     let mut wallet_path: Option<PathBuf> = None;
     let mut password_opt: Option<String> = None;
     let mut webhook_url: Option<String> = None;
@@ -57,8 +59,7 @@ fn main() {
                 i += 2;
             }
             "--testnet" => {
-                live_node_addr
-                    .get_or_insert_with(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
+                wallet_mode = true;
                 network_label = String::from("Global Public Testnet");
                 network = xcr_consensus::NetworkProfile::TestnetBeta;
                 i += 1;
@@ -218,17 +219,15 @@ fn main() {
         return;
     }
 
-    if live_node_addr.is_some() || wallet_path.is_some() {
-        let target_node = live_node_addr.unwrap_or_else(|| match network {
-            xcr_consensus::NetworkProfile::Mainnet => {
-                xcr_consensus::MAINNET_SEED_NODES[0].parse().unwrap()
-            }
-            xcr_consensus::NetworkProfile::TestnetBeta => {
-                xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap()
-            }
-            xcr_consensus::NetworkProfile::LocalDevnet => "127.0.0.1:9500".parse().unwrap(),
-        });
+    if wallet_mode || live_node_addr.is_some() || wallet_path.is_some() {
         let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
+        // Without --node, the wallet's own list of nodes, saved beside it: the built-in seeds
+        // only introduce it to others (`xcr_net::PeerBook`).
+        xcr_cli::set_cli_network(network);
+        let target_node = live_node_addr.unwrap_or_else(|| match network {
+            xcr_consensus::NetworkProfile::LocalDevnet => "127.0.0.1:9500".parse().unwrap(),
+            _ => xcr_cli::cli_wallet_node(&w_path),
+        });
         println!("==========================================================================");
         println!("  Credits (∀ / XCR) — Live Network Wallet & Merchant POS Terminal");
         println!("  Connected Node : {target_node} ({network_label})");
