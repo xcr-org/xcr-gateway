@@ -126,22 +126,20 @@ fn main() {
     }
 
     // Webhooks are signed with a secret only the shop knows. There is no default: the old one
-    // was public, so anyone could have forged a "payment received" notification.
+    // was public, so anyone could have forged a "payment received" notification. No secret is
+    // ever printed: terminal output often ends up in service logs.
+    const MAKE_ONE: &str = "Use a long random value that your server also knows, for example the output of `openssl rand -hex 32`, and keep it private.";
     let webhook_secret = match (&webhook_url, webhook_secret) {
         (None, s) => s.unwrap_or_default(),
         (Some(_), None) => {
             eprintln!(
-                "--webhook needs a secret to sign notifications with. Set --webhook-secret (or XCR_WEBHOOK_SECRET) to a long random value that your server also knows, for example this one, made just now:\n\n    {}\n\nKeep it private and give your server the same value.",
-                xcr_gateway::webhook::generate_webhook_secret()
+                "--webhook needs a secret to sign notifications with. Set --webhook-secret or XCR_WEBHOOK_SECRET. {MAKE_ONE}"
             );
             process::exit(2);
         }
         (Some(_), Some(s)) => {
             if let Err(e) = xcr_gateway::webhook::check_webhook_secret(&s) {
-                eprintln!(
-                    "--webhook-secret: {e}. For example, this one was made just now:\n\n    {}",
-                    xcr_gateway::webhook::generate_webhook_secret()
-                );
+                eprintln!("--webhook-secret: {e}. {MAKE_ONE}");
                 process::exit(2);
             }
             s
