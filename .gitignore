@@ -2,7 +2,8 @@
 /target/
 **/*.rs.bk
 
-# IDEs & Editors
+# IDEs, Agents & Editors
+.claude/
 .idea/
 .vs/
 .vscode/*

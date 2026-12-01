@@ -24,9 +24,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::{
-    CredEvalContext, CredScript, decode_witness_stack, hex_decode, hex_encode, hex_encode_into,
-};
+use xcr_sdk::{CredEvalContext, CredScript, decode_witness_stack, hex_decode, hex_encode};
 use xcr_types::{Address, Hash32};
 use xcr_zk::{StateInclusionProof, StateLeaf};
 
@@ -384,43 +382,6 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
             _ => rpc_err(&id_val, -32007, "polls RPC failed"),
         },
 
-        "xcr_getShieldedPool" => {
-            let start_index = extract_json_u64(body, "start_index").unwrap_or(0) as u32;
-            match rpc_call(
-                primary_node,
-                &NodeRpcRequest::GetShieldedNotes { start_index },
-                timeout,
-            ) {
-                Ok(NodeRpcResponse::ShieldedPoolSnapshot {
-                    total_notes,
-                    pool_balance,
-                    notes,
-                }) => {
-                    let mut out = String::with_capacity(96 + notes.len() * 320);
-                    let _ = write!(
-                        out,
-                        r#"{{"total_notes":{total_notes},"pool_balance":"{}","notes":["#,
-                        pool_balance.format_symbolic()
-                    );
-                    for (i, (nid, otp, com, eph, vt, _enc)) in notes.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        let _ = write!(out, r#"{{"note_id":"{nid}","one_time_pub":""#);
-                        hex_encode_into(&mut out, otp);
-                        out.push_str(r#"","pedersen_commit":""#);
-                        hex_encode_into(&mut out, com);
-                        out.push_str(r#"","ephemeral_pub":""#);
-                        hex_encode_into(&mut out, eph);
-                        let _ = write!(out, r#"","view_tag":{vt}}}"#);
-                    }
-                    out.push_str("]}");
-                    rpc_ok(&id_val, &out)
-                }
-                _ => rpc_err(&id_val, -32009, "shielded pool RPC failed"),
-            }
-        }
-
         "xcr_getLiquidityPools" | "xcr_getPrices" => {
             match rpc_call(primary_node, &NodeRpcRequest::GetPoolsAndPrices, timeout) {
                 Ok(NodeRpcResponse::PoolsAndPricesSnapshot { pools, feeds }) => {
@@ -506,8 +467,6 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     | NodeRpcRequest::IssueOrRevokeEndorsement { .. }
                     | NodeRpcRequest::PollAction { .. }
                     | NodeRpcRequest::SetDepositFilter { .. }
-                    | NodeRpcRequest::ShieldDeposit { .. }
-                    | NodeRpcRequest::ShieldRingTransfer { .. }
                     | NodeRpcRequest::PoolLiquidity { .. }
                     | NodeRpcRequest::BestPriceSwap { .. }
                     | NodeRpcRequest::SubmitPriceReport { .. }
