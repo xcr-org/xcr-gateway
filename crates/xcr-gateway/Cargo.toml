@@ -4,21 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Stage-4 zero-dependency HTTP/JSON Consumer Pocket & Vault Web Wallet and Merchant POS Terminal."
+description = "Zero-dependency HTTP/JSON-RPC Merchant POS, Live Web Wallet, and Block Explorer Snapshotter for Credits (XCR)."
 
 [dependencies]
-xcr-types = { path = "../xcr-types" }
-xcr-crypto = { path = "../xcr-crypto" }
-xcr-ponc = { path = "../xcr-ponc" }
-xcr-zk = { path = "../xcr-zk" }
-xcr-consensus = { path = "../xcr-consensus" }
-xcr-storage = { path = "../xcr-storage" }
-xcr-net = { path = "../xcr-net" }
-xcr-sdk = { path = "../xcr-sdk" }
-xcr-cli = { path = "../xcr-cli" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-zk = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-storage = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-net = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
+xcr-cli = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-xcr-node = { path = "../xcr-node" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-credits.git", tag = "core-0.4.120" }
