@@ -29,8 +29,8 @@ pub(crate) enum Endpoint {
     Wallet,
 }
 
-/// The `GET` endpoints a shop's customers call from other sites.
-const SHOP_GETS: [&str; 8] = [
+/// The `GET` endpoints a shop's customers (or `HTTP 402` API callers) call from other sites.
+const SHOP_GETS: [&str; 10] = [
     "/embed/xcr-checkout.js",
     "/api/invoice-uri",
     "/api/qr.svg",
@@ -38,6 +38,8 @@ const SHOP_GETS: [&str; 8] = [
     "/api/pay-button",
     "/api/receipt-key",
     "/api/reserves",
+    "/api/402/challenge",
+    "/api/402/verify",
     "/.well-known/xcr-pay.json",
 ];
 
@@ -107,15 +109,15 @@ pub(crate) fn cross_site(raw_http: &str) -> bool {
     !(own("http://") || own("https://"))
 }
 
-/// True if the `Host` header names this computer strictly via loopback (`127.0.0.1` / `[::1]`)
-/// or `localhost`.
+/// True if the `Host` header is present and names this computer strictly via loopback
+/// (`127.0.0.1` / `[::1]`) or `localhost`.
 ///
-/// Public or LAN IPv4/IPv6 literals and arbitrary hostnames are NEVER treated as local, preventing
-/// both DNS-rebinding attacks and accidental exposure if a wallet server is ever bound or proxied
-/// on a non-loopback interface.
+/// Missing `Host` headers, public or LAN IPv4/IPv6 literals (including IPv4-mapped IPv6
+/// `[::ffff:127.0.0.1]` when non-loopback), and arbitrary hostnames are NEVER treated as local,
+/// preventing HTTP/1.0 Host-omission bypasses, DNS-rebinding attacks, and accidental exposure.
 pub(crate) fn host_is_local(raw_http: &str) -> bool {
     let Some(host) = header(raw_http, "host") else {
-        return true;
+        return false;
     };
     if host.is_empty() {
         return false;
@@ -126,7 +128,7 @@ pub(crate) fn host_is_local(raw_http: &str) -> bool {
             Some((v6, port)) if port.is_empty() || port.strip_prefix(':').is_some_and(is_port) => {
                 return v6
                     .parse::<std::net::Ipv6Addr>()
-                    .is_ok_and(|ip| ip.is_loopback());
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback());
             }
             _ => return false,
         }
@@ -147,8 +149,19 @@ fn is_port(s: &str) -> bool {
     !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Why a wallet request was refused, or `None` if it may go ahead.
-pub(crate) fn refuse_wallet_request(raw_http: &str) -> Option<&'static str> {
+/// Checks both the TCP peer IP (when provided) and HTTP headers so reverse-proxied or `0.0.0.0`
+/// bindings never expose owner-only wallet endpoints even if a remote client spoofs `Host: 127.0.0.1`.
+pub(crate) fn refuse_wallet_request_from(
+    raw_http: &str,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Option<&'static str> {
+    if let Some(ip) = peer_ip
+        && !ip.to_canonical().is_loopback()
+    {
+        return Some(
+            "Wallet owner endpoints only accept loopback connections on this machine (127.0.0.1 / ::1).",
+        );
+    }
     if !host_is_local(raw_http) {
         return Some(
             "The wallet answers only at loopback or localhost, for example http://127.0.0.1:8080.",
@@ -290,7 +303,7 @@ mod tests {
         ] {
             assert!(!host_is_local(&req(&format!("Host: {bad}\r\n"))), "{bad}");
         }
-        assert!(host_is_local(&req("")));
+        assert!(!host_is_local(&req("")));
     }
 
     #[test]

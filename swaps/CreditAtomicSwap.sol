@@ -23,6 +23,11 @@ contract CreditAtomicSwap {
     uint8 private constant STATUS_CLAIMED = 2;
     uint8 private constant STATUS_REFUNDED = 3;
 
+    /// @notice Minimum and maximum HTLC timelock bounds preventing 1-second race/griefing locks.
+    uint64 public constant MIN_SWAP_DURATION = 15 minutes;
+    uint64 public constant MAX_SWAP_DURATION = 30 days;
+    uint256 public constant MAX_TARGET_HANDLE_BYTES = 128;
+
     struct Escrow {
         address depositor;
         address recipient;
@@ -77,7 +82,9 @@ contract CreditAtomicSwap {
             recipient == address(0) ||
             msg.value == 0 ||
             sha256Hashlock == bytes32(0) ||
-            expiry <= block.timestamp
+            expiry < block.timestamp + MIN_SWAP_DURATION ||
+            expiry > block.timestamp + MAX_SWAP_DURATION ||
+            bytes(xcrTargetHandleOrPocket).length > MAX_TARGET_HANDLE_BYTES
         ) {
             revert InvalidParameters();
         }
@@ -135,7 +142,9 @@ contract CreditAtomicSwap {
             recipient == address(0) ||
             amount == 0 ||
             sha256Hashlock == bytes32(0) ||
-            expiry <= block.timestamp
+            expiry < block.timestamp + MIN_SWAP_DURATION ||
+            expiry > block.timestamp + MAX_SWAP_DURATION ||
+            bytes(xcrTargetHandleOrPocket).length > MAX_TARGET_HANDLE_BYTES
         ) {
             revert InvalidParameters();
         }

@@ -499,8 +499,13 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function encryptOrUnlock() {
-      const pw = encodeURIComponent(document.getElementById('walletPass').value);
-      const r = await apiPost(`/api/wallet/unlock?password=${pw}`);
+      const pw = document.getElementById('walletPass').value;
+      const r = await fetch('/api/wallet/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-XCR-CSRF': CSRF_TOKEN },
+        body: JSON.stringify({ password: pw })
+      }).then(x => x.json());
+      document.getElementById('walletPass').value = '';
       document.getElementById('lightOut').textContent = r.message || (r.ok ? '✓ Keystore ready' : r.error);
       await refresh();
     }
@@ -541,23 +546,26 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function createPosQr() {
-      const amt = encodeURIComponent(document.getElementById('regAmount').value);
+      const rawAmt = document.getElementById('regAmount').value.trim();
+      const amt = encodeURIComponent(rawAmt);
       const memo = encodeURIComponent(document.getElementById('regMemo').value);
-      const inv = 'POS-' + Math.floor(1000 + Math.random() * 9000);
+      const randBytes = new Uint8Array(8);
+      crypto.getRandomValues(randBytes);
+      const inv = 'POS-' + Array.from(randBytes, b => b.toString(16).padStart(2, '0')).join('');
       const wantReceipt = document.getElementById('regReceipt').checked ? '&receipt=1' : '';
       const r = await fetch(`/api/invoice-uri?amount=${amt}&invoice=${inv}&memo=${memo}${wantReceipt}`).then(x => x.json());
       document.getElementById('regQrImg').src = `/api/qr.svg?data=${encodeURIComponent(r.uri)}`;
       document.getElementById('regUriText').textContent = r.uri.slice(0, 52) + '…';
       document.getElementById('regQrWrap').style.display = 'block';
-      document.getElementById('regStatus').innerHTML = `<span style="color:var(--gold)">Watching 1-byte view tags for <b>${esc(inv)}</b> (${esc(decodeURIComponent(amt))} XCR)...</span>`;
+      document.getElementById('regStatus').innerHTML = `<span style="color:var(--gold)">Watching 1-byte view tags for <b>${esc(inv)}</b> (${esc(rawAmt)} XCR)...</span>`;
       if (posWatchTimer) clearInterval(posWatchTimer);
       posWatchTimer = setInterval(async () => {
-        const sc = await apiPost('/api/scan-stealth');
-        if (sc.claimed > 0) {
+        await apiPost('/api/scan-stealth');
+        const st = await fetch(`/api/checkout-status?inv=${encodeURIComponent(inv)}&min_xcr=${amt}`).then(x => x.json());
+        if (st.paid) {
           clearInterval(posWatchTimer);
           posWatchTimer = null;
-          const note = (sc.memos && sc.memos.length) ? sc.memos.join(' · ') : inv;
-          document.getElementById('regStatus').innerHTML = `<div class="paid-banner">✓ PAID &amp; SETTLED: +${esc(sc.amount)}<br/><span class="mono">${esc(note)}</span></div>`;
+          document.getElementById('regStatus').innerHTML = `<div class="paid-banner">✓ PAID &amp; SETTLED: +${esc(st.amount)}<br/><span class="mono">${esc(inv)}</span></div>`;
           watchReceipt(inv);
           await refresh();
         }

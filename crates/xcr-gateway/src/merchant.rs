@@ -83,7 +83,7 @@ pub fn receipts_json(seed: Option<&[u8; 32]>, wallet: &Path) -> String {
                 json_escape(&r.invoice),
                 r.amount.format_symbolic(),
                 xcr_sdk::format_utc_minute(r.received_unix),
-                r.payer,
+                json_escape(&r.payer),
                 r.confirmed,
                 r.can_refund,
                 r.refunded.format_symbolic(),
@@ -152,7 +152,10 @@ pub fn add_receipt_params(
     host: Option<&str>,
     rkey: Option<&str>,
 ) -> String {
-    let Some(host) = host.filter(|_| query_receipt || travel_rule) else {
+    let Some(host) = host
+        .filter(|_| query_receipt || travel_rule)
+        .filter(|h| is_safe_host_authority(h))
+    else {
         return uri;
     };
     let uri = if vasp.trim().is_empty() {
@@ -161,12 +164,28 @@ pub fn add_receipt_params(
         let sep = if uri.contains('?') { '&' } else { '?' };
         format!("{uri}{sep}vasp={}", xcr_sdk::url_encode(vasp.trim()))
     };
+    let scheme = if host.starts_with("127.0.0.1")
+        || host.starts_with("[::1]")
+        || host.eq_ignore_ascii_case("localhost")
+        || host.starts_with("localhost:")
+    {
+        "http"
+    } else {
+        "https"
+    };
     with_receipt(
         &uri,
-        &format!("http://{host}/api/receipt"),
+        &format!("{scheme}://{host}/api/receipt"),
         rkey,
         travel_rule,
     )
+}
+
+fn is_safe_host_authority(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
 /// `GET /api/reserves`: the report, or `None` before one is published.

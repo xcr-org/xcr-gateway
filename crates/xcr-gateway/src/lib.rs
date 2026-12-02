@@ -5,6 +5,7 @@
 //! encrypted `ISO-20022` commercial receipts, `Savings Vault` wrench-attack cancellation,
 //! `MobileLightClient` Merkle proofs, and `PersistentLedger` (`XCRWAL01`) crash-safe storage.
 
+pub mod agent_pay;
 pub mod explorer;
 mod http_guard;
 pub mod jsonrpc;
@@ -437,14 +438,14 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
     let csrf_token = generate_csrf_token();
     let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
 
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
-            Ok(s) => s,
+    loop {
+        let (mut stream, peer_addr) = match listener.accept() {
+            Ok(pair) => pair,
             Err(_) => continue,
         };
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
         let Some(req_text) = read_http_request(&mut stream, 16_384) else {
             continue;
         };
@@ -457,7 +458,8 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
         let kind = http_guard::endpoint(method, path);
         let extra_hdrs = http_guard::response_headers(kind);
         if kind == Endpoint::Wallet
-            && let Some(why) = http_guard::refuse_wallet_request(&req_text)
+            && let Some(why) =
+                http_guard::refuse_wallet_request_from(&req_text, Some(peer_addr.ip()))
         {
             let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
             write_http_response(
@@ -674,7 +676,6 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
             return Ok(());
         }
     }
-    Ok(())
 }
 
 /// Streams HTTP/1.1 response headers + body through a stack `BufWriter` without formatting/copying
@@ -845,6 +846,7 @@ fn parse_usize_ascii(bytes: &[u8]) -> Option<usize> {
 /// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body across split TCP
 /// segments, including `Expect: 100-continue` clients such as `curl` and `.NET HttpClient`).
 pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut raw = Vec::with_capacity(2_048);
     let mut chunk = [0u8; 4_096];
     let mut expected_total: Option<usize> = None;
@@ -856,6 +858,15 @@ pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> Opt
         {
             break;
         }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(
+            deadline
+                .saturating_duration_since(now)
+                .max(std::time::Duration::from_millis(20)),
+        ));
         let prev_len = raw.len();
         let n = match stream.read(&mut chunk) {
             Ok(0) => break,
