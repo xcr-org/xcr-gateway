@@ -16,8 +16,8 @@ use xcr_cli::merchant::{
 use xcr_cli::{
     cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2, cli_shutdown_daemon,
 };
-use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
+use xcr_gateway::{http_request, http_request_with_token};
 use xcr_net::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
@@ -200,16 +200,28 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     assert!(status.contains(r#""refundable":true"#), "{status}");
     let receipt_id = json_string_field(&status, "receipt_id").unwrap();
 
-    // Receipts are for the shop's own terminal only.
+    // Receipts and refunds are for the shop's own terminal only (require session CSRF token).
     let (code, _) = http_request(gw, "GET", "/api/receipts").unwrap();
     assert_eq!(code, 403);
-
-    // The shop refunds part of it. Nothing in the request names the customer.
-    let shop_before = balance(&shop, node);
-    let (code, refund) = http_request(
+    let (code_unauth_refund, _) = http_request(
         gw,
         "POST",
         &format!("/api/refund?id={receipt_id}&amount=2.00"),
+    )
+    .unwrap();
+    assert_eq!(code_unauth_refund, 403);
+
+    let (_, html) = http_request(gw, "GET", "/").unwrap();
+    let tok_at = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
+    let csrf = &html[tok_at..tok_at + 32];
+
+    // The shop refunds part of it. Nothing in the request names the customer.
+    let shop_before = balance(&shop, node);
+    let (code, refund) = http_request_with_token(
+        gw,
+        "POST",
+        &format!("/api/refund?id={receipt_id}&amount=2.00"),
+        csrf,
     )
     .unwrap();
     assert_eq!(code, 200, "{refund}");
@@ -240,10 +252,11 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     assert_eq!(balance(&customer, node), before_scan.saturating_add(amount));
 
     // A return address takes one refund.
-    let (_, again) = http_request(
+    let (_, again) = http_request_with_token(
         gw,
         "POST",
         &format!("/api/refund?id={receipt_id}&amount=1.00"),
+        csrf,
     )
     .unwrap();
     assert_eq!(json_bool_field(&again, "accepted"), Some(false), "{again}");

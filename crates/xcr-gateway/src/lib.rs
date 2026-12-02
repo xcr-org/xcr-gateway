@@ -443,6 +443,8 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
             Err(_) => continue,
         };
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
         let Some(req_text) = read_http_request(&mut stream, 16_384) else {
             continue;
         };
@@ -467,8 +469,11 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
             );
             continue;
         }
-        if method == "POST" && !check_csrf_request_allowed(&req_text, &csrf_token) {
-            let body = r#"{"accepted":false,"error":"blocked by CSRF / cross-origin protection"}"#;
+        if method == "POST"
+            && kind == Endpoint::Wallet
+            && !check_csrf_request_allowed(&req_text, &csrf_token)
+        {
+            let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
             write_http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -708,6 +713,30 @@ pub fn http_request(addr: SocketAddr, method: &str, target: &str) -> io::Result<
     Ok((code, body.to_owned()))
 }
 
+/// Issues an authenticated HTTP/1.1 request carrying the gateway's `X-XCR-CSRF` session token.
+pub fn http_request_with_token(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    csrf_token: &str,
+) -> io::Result<(u16, String)> {
+    let mut stream = TcpStream::connect(addr)?;
+    let req = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nX-XCR-CSRF: {csrf_token}\r\nX-XCR-Token: {csrf_token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(500);
+    Ok((code, body.to_owned()))
+}
+
 pub(crate) fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -769,38 +798,14 @@ pub(crate) fn generate_csrf_token() -> String {
     h.to_hex()[..32].to_owned()
 }
 
-/// Blocks cross-site browser CSRF requests (`Sec-Fetch-Site: cross-site` or `Origin:` without a
-/// matching `X-XCR-Token` header), while allowing authenticated UI calls and local CLI scripts.
+/// Enforces both cross-site browser isolation AND mandatory `X-XCR-CSRF` / `X-XCR-Token`
+/// verification on mutating wallet `POST` requests, regardless of whether `Origin` or
+/// `Sec-Fetch-Site` headers are present (closing local `curl` / SSRF bypasses).
 pub(crate) fn check_csrf_request_allowed(raw_http: &str, expected_token: &str) -> bool {
-    let head = raw_http.split("\r\n\r\n").next().unwrap_or(raw_http);
-    let mut has_browser_context = false;
-    let mut is_cross_site = false;
-    let mut supplied_token: Option<&str> = None;
-
-    for line in head.lines().skip(1) {
-        if let Some((name, val)) = line.split_once(':') {
-            let k = name.trim();
-            let v = val.trim();
-            if k.eq_ignore_ascii_case("origin") {
-                has_browser_context = true;
-            } else if k.eq_ignore_ascii_case("sec-fetch-site") {
-                has_browser_context = true;
-                if v.eq_ignore_ascii_case("cross-site") {
-                    is_cross_site = true;
-                }
-            } else if k.eq_ignore_ascii_case("x-xcr-token") {
-                supplied_token = Some(v);
-            }
-        }
-    }
-    if is_cross_site {
+    if http_guard::cross_site(raw_http) {
         return false;
     }
-    if let Some(tok) = supplied_token {
-        return xcr_crypto::ct_eq_slice(tok.as_bytes(), expected_token.as_bytes());
-    }
-    // Browser requests ALWAYS include `Origin` or `Sec-Fetch-*` on `POST`, so require `X-XCR-Token`:
-    !has_browser_context
+    http_guard::has_session_token(raw_http, expected_token)
 }
 
 #[inline]
@@ -930,15 +935,27 @@ mod tests {
         let (code_ui, html) = http_request(addr, "GET", "/").unwrap();
         assert_eq!(code_ui, 200);
         assert!(html.contains("Credits (∀ / XCR) Wallet"));
+        let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
+        let csrf = &html[tok_idx..tok_idx + 32];
 
         let (code_st, st_json) = http_request(addr, "GET", "/api/state").unwrap();
         assert_eq!(code_st, 200);
         assert!(st_json.contains(r#""pocket_nonce":0"#));
 
-        let (code_pay, pay_json) = http_request(
+        // Unauthenticated `POST` without `Origin`/`Sec-Fetch-Site` (`curl` attack) must be refused:
+        let (code_no_tok, _) = http_request(
             addr,
             "POST",
             "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1",
+        )
+        .unwrap();
+        assert_eq!(code_no_tok, 403);
+
+        let (code_pay, pay_json) = http_request_with_token(
+            addr,
+            "POST",
+            "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1",
+            csrf,
         )
         .unwrap();
         assert_eq!(code_pay, 200);
@@ -948,15 +965,18 @@ mod tests {
         assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
         assert!(pay_json.contains(r#""zk_verified":true"#));
 
-        let (_, vq_json) = http_request(addr, "POST", "/api/vault/queue?credits=200").unwrap();
+        let (_, vq_json) =
+            http_request_with_token(addr, "POST", "/api/vault/queue?credits=200", csrf).unwrap();
         assert!(vq_json.contains(r#""queued":true"#));
-        let (_, vc_json) = http_request(addr, "POST", "/api/vault/cancel?id=1").unwrap();
+        let (_, vc_json) =
+            http_request_with_token(addr, "POST", "/api/vault/cancel?id=1", csrf).unwrap();
         assert!(vc_json.contains(r#""cancelled":true"#));
 
         let (_, lv_json) = http_request(addr, "GET", "/api/light-verify").unwrap();
         assert!(lv_json.contains(r#""verified":true"#));
 
-        let (code_fc, fc_json) = http_request(addr, "POST", "/api/faucet").unwrap();
+        let (code_fc, fc_json) =
+            http_request_with_token(addr, "POST", "/api/faucet", csrf).unwrap();
         assert_eq!(code_fc, 200);
         assert!(fc_json.contains(r#""faucet":true"#));
 
@@ -999,7 +1019,7 @@ mod tests {
         assert!(shop.starts_with("HTTP/1.1 200 OK"), "{shop}");
         assert!(shop.contains("Access-Control-Allow-Origin: *"), "{shop}");
 
-        let _ = http_request(addr, "POST", "/api/shutdown").unwrap();
+        let _ = http_request_with_token(addr, "POST", "/api/shutdown", csrf).unwrap();
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

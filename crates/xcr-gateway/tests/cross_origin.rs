@@ -97,7 +97,14 @@ fn start(tag: &str, password: Option<&'static str>) -> (SocketAddr, PathBuf) {
 }
 
 fn stop(addr: SocketAddr, dir: PathBuf) {
-    let r = send(addr, "POST", "/api/shutdown", &host(addr), "");
+    let tok = session_token(addr);
+    let r = send(
+        addr,
+        "POST",
+        "/api/shutdown",
+        &format!("{}X-XCR-CSRF: {tok}\r\n", host(addr)),
+        "",
+    );
     assert_eq!(r.code, 200, "{}", r.body);
     let _ = fs::remove_dir_all(dir);
 }
@@ -276,6 +283,7 @@ fn shop_endpoints_stay_open_to_every_site() {
         "/api/invoice-uri?amount=4.95&invoice=WEB-1&memo=Coffee",
         "/api/qr.svg?data=hello",
         "/api/pay-button?amount=5.00&label=Coffee",
+        "/api/receipt-key",
         "/.well-known/xcr-pay.json",
     ] {
         let r = send(addr, "GET", path, &from_other_site(addr), "");
@@ -291,6 +299,27 @@ fn shop_endpoints_stay_open_to_every_site() {
         );
         assert_eq!(r.code, 200, "{path}: {}", r.body);
     }
+    // `GET /api/reserves` (404 before a report is published, not 403!) and `POST /api/receipt`
+    // must also work cross-origin and behind a shop domain (`Endpoint::Shop`).
+    let res_check = send(
+        addr,
+        "GET",
+        "/api/reserves",
+        "Host: shop.example\r\nOrigin: https://blog.example\r\nSec-Fetch-Site: cross-site\r\n",
+        "",
+    );
+    assert_eq!(res_check.code, 404, "{}", res_check.body);
+    assert!(res_check.cors());
+
+    let rec_check = send(
+        addr,
+        "POST",
+        "/api/receipt",
+        "Host: shop.example\r\nOrigin: https://blog.example\r\nSec-Fetch-Site: cross-site\r\n",
+        "xcrreceipt1_00",
+    );
+    assert_eq!(rec_check.code, 200, "{}", rec_check.body);
+    assert!(rec_check.cors());
     stop(addr, dir);
 }
 
@@ -376,4 +405,181 @@ fn recovery_words_need_the_password_even_when_unlocked() {
     assert_eq!(again.code, 200, "{}", again.body);
     assert_eq!(again.body, r.body);
     stop(addr, dir);
+}
+
+#[test]
+fn curl_style_posts_without_origin_require_csrf_and_public_ip_hosts_are_refused() {
+    let (addr, dir) = start("curl_csrf", None);
+
+    // Omitting Origin and Sec-Fetch-Site (`curl` attack) must NOT bypass CSRF on wallet POSTs:
+    for path in [
+        "/api/pay?amount=1.00",
+        "/api/wallet/lock",
+        "/api/shamir/split?k=2&n=3",
+        "/api/export-mnemonic",
+        "/api/recover?words=abandon",
+        "/api/shutdown",
+    ] {
+        let r = send(addr, "POST", path, &host(addr), "");
+        assert_eq!(
+            r.code, 403,
+            "{path} without CSRF token should be 403: {}",
+            r.body
+        );
+    }
+
+    // Public or LAN IP literals in Host header must NEVER be accepted as local:
+    for bad_host in ["8.8.8.8:8080", "192.168.1.20:8080", "[2001:db8::1]:8080"] {
+        let r = send(
+            addr,
+            "GET",
+            "/api/state",
+            &format!("Host: {bad_host}\r\n"),
+            "",
+        );
+        assert_eq!(r.code, 403, "{bad_host}: {}", r.body);
+    }
+
+    // Vault queue on a fresh zero-balance live wallet must NOT fabricate a 500 XCR demo balance:
+    let token = session_token(addr);
+    let vq = send(
+        addr,
+        "POST",
+        "/api/vault/queue?credits=50",
+        &format!("{}X-XCR-CSRF: {token}\r\n", host(addr)),
+        "",
+    );
+    assert_eq!(vq.code, 200);
+    assert!(vq.body.contains(r#""queued":false"#), "{}", vq.body);
+
+    stop(addr, dir);
+}
+
+#[test]
+fn shamir_split_export_mnemonic_and_recover_protect_encrypted_wallets_and_rate_limit_unlock() {
+    let (addr, dir) = start("enc_hardening", Some("vault-pass-99"));
+    let token = session_token(addr);
+    let wallet_file = dir.join("shop.wallet");
+    assert!(xcr_sdk::is_encrypted_wallet_bytes(
+        &fs::read(&wallet_file).unwrap()
+    ));
+    let auth_json_hdr = format!(
+        "{}X-XCR-CSRF: {token}\r\nContent-Type: application/json\r\n",
+        from_wallet_page(addr)
+    );
+
+    // 1. Shamir split & export-mnemonic require passphrase in JSON body when encrypted on disk:
+    let no_pw_split = send(
+        addr,
+        "POST",
+        "/api/shamir/split",
+        &auth_json_hdr,
+        r#"{"k":2,"n":3}"#,
+    );
+    assert_eq!(no_pw_split.code, 403, "{}", no_pw_split.body);
+    assert!(no_pw_split.body.contains("password_required"));
+
+    let bad_pw_split = send(
+        addr,
+        "POST",
+        "/api/shamir/split",
+        &auth_json_hdr,
+        r#"{"k":2,"n":3,"password":"wrong"}"#,
+    );
+    assert_eq!(bad_pw_split.code, 403);
+
+    let ok_split = send(
+        addr,
+        "POST",
+        "/api/shamir/split",
+        &auth_json_hdr,
+        r#"{"k":2,"n":3,"password":"vault-pass-99"}"#,
+    );
+    assert_eq!(ok_split.code, 200, "{}", ok_split.body);
+    assert!(ok_split.body.contains("xcrshare1_"), "{}", ok_split.body);
+
+    let no_pw_exp = send(addr, "POST", "/api/export-mnemonic", &auth_json_hdr, "{}");
+    assert_eq!(no_pw_exp.code, 403);
+    let ok_exp = send(
+        addr,
+        "POST",
+        "/api/export-mnemonic",
+        &auth_json_hdr,
+        r#"{"password":"vault-pass-99"}"#,
+    );
+    assert_eq!(ok_exp.code, 200, "{}", ok_exp.body);
+    let mnemonic = xcr_sdk::checkout::json_string_field(&ok_exp.body, "mnemonic").unwrap();
+    assert_eq!(mnemonic.split_whitespace().count(), 24);
+
+    // 2. Recover & Shamir combine refuse to silently downgrade an encrypted wallet file to plaintext:
+    let downgrade_rec = send(
+        addr,
+        "POST",
+        "/api/recover",
+        &auth_json_hdr,
+        &format!(r#"{{"words":"{mnemonic}"}}"#),
+    );
+    assert_eq!(downgrade_rec.code, 403, "{}", downgrade_rec.body);
+    assert!(xcr_sdk::is_encrypted_wallet_bytes(
+        &fs::read(&wallet_file).unwrap()
+    ));
+
+    let safe_rec = send(
+        addr,
+        "POST",
+        "/api/recover",
+        &auth_json_hdr,
+        &format!(r#"{{"words":"{mnemonic}","password":"new-pass-88"}}"#),
+    );
+    assert_eq!(safe_rec.code, 200, "{}", safe_rec.body);
+    assert!(xcr_sdk::is_encrypted_wallet_bytes(
+        &fs::read(&wallet_file).unwrap()
+    ));
+
+    // 3. Lock and verify per-IP unlock failure rate-limiting triggers 429 Too Many Requests:
+    let _ = send(addr, "POST", "/api/wallet/lock", &auth_json_hdr, "");
+    for _ in 0..5 {
+        let bad = send(
+            addr,
+            "POST",
+            "/api/wallet/unlock?password=wrong",
+            &auth_json_hdr,
+            "",
+        );
+        assert_eq!(bad.code, 403);
+    }
+    let throttled = send(
+        addr,
+        "POST",
+        "/api/wallet/unlock?password=new-pass-88",
+        &auth_json_hdr,
+        "",
+    );
+    assert_eq!(throttled.code, 429, "{}", throttled.body);
+
+    stop(addr, dir);
+}
+
+#[test]
+fn mainnet_gateway_refuses_unmarked_clock_derived_seed() {
+    let dir = temp_dir("mainnet_seed_gate");
+    let bad_wallet = dir.join("old_clock.wallet");
+    let mut plain = Vec::from(&xcr_sdk::PLAIN_WALLET_MAGIC[..]);
+    plain.extend_from_slice(&[0x42; 32]); // unmarked pre-Nov-29 style seed
+    assert!(!xcr_sdk::is_current_seed(&[0x42; 32]));
+    fs::write(&bad_wallet, plain).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let res = serve_live_wallet_gateway(
+        listener,
+        &bad_wallet,
+        no_node(),
+        "Mainnet".into(),
+        xcr_consensus::NetworkProfile::Mainnet,
+    );
+    assert!(
+        res.is_err(),
+        "Mainnet must refuse unmarked pre-Nov-29 wallet seed"
+    );
+    let _ = fs::remove_dir_all(dir);
 }

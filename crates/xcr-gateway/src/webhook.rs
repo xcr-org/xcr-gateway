@@ -23,6 +23,10 @@ pub const EMBED_CHECKOUT_JS: &str = r##"(function(){
   const scriptEl = document.currentScript || document.querySelector('script[src*="xcr-checkout.js"]');
   const origin = scriptEl ? new URL(scriptEl.src, window.location.href).origin : window.location.origin;
 
+  function escapeHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
   function mountButton(el) {
     if (el.dataset.xcrMounted) return;
     el.dataset.xcrMounted = '1';
@@ -38,20 +42,22 @@ pub const EMBED_CHECKOUT_JS: &str = r##"(function(){
   async function openModal(hostEl, amt, memo) {
     const inv = 'WEB-' + Math.floor(100000 + Math.random() * 900000);
     const info = await fetch(`${origin}/api/invoice-uri?amount=${encodeURIComponent(amt)}&invoice=${inv}&memo=${encodeURIComponent(memo)}`).then(r => r.json());
+    const safeUri = String(info.uri || '');
     const overlay = document.createElement('div');
     overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.72);display:flex;align-items:center;justify-content:center;z-index:99999;';
     const box = document.createElement('div');
     box.style.cssText = 'background:#181d22;color:#eef2f6;border:1px solid #2a323b;border-radius:16px;padding:22px;width:320px;text-align:center;font-family:system-ui,sans-serif;';
     box.innerHTML = `
       <div style="font-weight:700;font-size:16px;margin-bottom:4px;">Pay with Credits (\u2200)</div>
-      <div style="color:#94a3b8;font-size:12.5px;margin-bottom:12px;">\u2200 ${amt} XCR \u00b7 ${memo} (${inv})</div>
+      <div style="color:#94a3b8;font-size:12.5px;margin-bottom:12px;">\u2200 ${escapeHtml(amt)} XCR \u00b7 ${escapeHtml(memo)} (${escapeHtml(inv)})</div>
       <div style="background:#fff;border-radius:12px;padding:10px;width:190px;height:190px;margin:0 auto 12px;">
-        <img src="${origin}/api/qr.svg?data=${encodeURIComponent(info.uri)}" style="width:100%;height:100%;display:block;" alt="XCR QR"/>
+        <img src="${origin}/api/qr.svg?data=${encodeURIComponent(safeUri)}" style="width:100%;height:100%;display:block;" alt="XCR QR"/>
       </div>
       <div id="xcrModalState" style="font-size:12.5px;color:#c8a96e;margin-bottom:12px;">Scan QR or tap URI \u2014 settles in ~170 ms</div>
-      <input readonly value="${info.uri}" onclick="this.select()" style="width:100%;background:#0f1215;border:1px solid #2a323b;color:#eef2f6;padding:6px 8px;border-radius:6px;font:11px monospace;margin-bottom:10px;"/>
+      <input id="xcrModalUriInput" readonly onclick="this.select()" style="width:100%;background:#0f1215;border:1px solid #2a323b;color:#eef2f6;padding:6px 8px;border-radius:6px;font:11px monospace;margin-bottom:10px;"/>
       <button id="xcrCloseBtn" style="background:transparent;color:#94a3b8;border:1px solid #2a323b;border-radius:7px;padding:6px 14px;cursor:pointer;">Cancel</button>
     `;
+    box.querySelector('#xcrModalUriInput').value = safeUri;
     overlay.appendChild(box);
     document.body.appendChild(overlay);
 
@@ -59,7 +65,10 @@ pub const EMBED_CHECKOUT_JS: &str = r##"(function(){
       const st = await fetch(`${origin}/api/checkout-status?inv=${encodeURIComponent(inv)}`).then(r => r.json()).catch(() => ({ paid: false }));
       if (st.paid) {
         clearInterval(timer);
-        document.getElementById('xcrModalState').innerHTML = `<strong style="color:#76b82a">\u2713 PAID &amp; SETTLED (${st.amount})</strong>`;
+        const stateEl = box.querySelector('#xcrModalState');
+        if (stateEl) {
+          stateEl.innerHTML = `<strong style="color:#76b82a">\u2713 PAID &amp; SETTLED (${escapeHtml(st.amount)})</strong>`;
+        }
         hostEl.dispatchEvent(new CustomEvent('xcr:paid', { detail: st, bubbles: true }));
         setTimeout(() => overlay.remove(), 1800);
       }
@@ -244,5 +253,13 @@ mod tests {
         assert!(verify_webhook_signature(secret, body, sig_val));
         assert!(!verify_webhook_signature("wrong_secret", body, sig_val));
         assert!(body.contains("Indie Game Key"));
+    }
+
+    #[test]
+    fn embed_checkout_js_escapes_untrusted_dom_strings() {
+        assert!(EMBED_CHECKOUT_JS.contains("function escapeHtml("));
+        assert!(!EMBED_CHECKOUT_JS.contains("${memo}"));
+        assert!(!EMBED_CHECKOUT_JS.contains("${st.amount}"));
+        assert!(!EMBED_CHECKOUT_JS.contains("value=\"${info.uri}\""));
     }
 }

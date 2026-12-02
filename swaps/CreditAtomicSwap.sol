@@ -7,14 +7,14 @@ pragma solidity ^0.8.24;
 ///         bridges, zero multisig custodians, and zero external Solidity dependencies**.
 /// @dev Uses EVM precompile `0x02` (`sha256(abi.encodePacked(preimage))`) rather than `keccak256`
 ///      so the **exact same 32-byte preimage** unlocks both this contract and Credit's `HTLC`
-///      (`credit-cli htlc-lock` / `htlc-claim`).
+///      (`xcr-cli htlc-lock` / `htlc-claim`).
 ///
 /// Cross-Chain Swap Safety Ordering:
 /// 1. Taker (buying XCR with ETH/USDC) generates `(preimage, hashlock = sha256(preimage))` via
-///    `credit-cli htlc-secret` and locks ETH/ERC-20 here with `expiry = now + 4 hours`.
+///    `xcr-cli htlc-secret` and locks ETH/ERC-20 here with `expiry = now + 4 hours`.
 /// 2. Maker (selling XCR) verifies the `Locked` event here, then locks `XCR` on Credit to the
 ///    identical `hashlock` with a **shorter** `expiry = now + 1 hour`.
-/// 3. Taker claims `XCR` on Credit (`credit-cli htlc-claim --preimage <S>`), exposing `<S>`.
+/// 3. Taker claims `XCR` on Credit (`xcr-cli htlc-claim --preimage <S>`), exposing `<S>`.
 /// 4. Maker calls `claim(escrowId, S)` on this contract to sweep ETH/ERC-20! If abandoned, both
 ///    sides call `refund` after their respective `expiry` timestamps.
 contract CreditAtomicSwap {
@@ -131,6 +131,7 @@ contract CreditAtomicSwap {
     ) external nonReentrant returns (bytes32 escrowId) {
         if (
             token == address(0) ||
+            token.code.length == 0 ||
             recipient == address(0) ||
             amount == 0 ||
             sha256Hashlock == bytes32(0) ||
@@ -158,20 +159,27 @@ contract CreditAtomicSwap {
             depositor: msg.sender,
             recipient: recipient,
             token: token,
-            amount: amount,
+            amount: 0,
             hashlock: sha256Hashlock,
             expiry: expiry,
             status: STATUS_OPEN
         });
 
+        uint256 balBefore = _balanceOf(token, address(this));
         _safeTransferFrom(token, msg.sender, address(this), amount);
+        uint256 balAfter = _balanceOf(token, address(this));
+        if (balAfter <= balBefore) revert InvalidParameters();
+        uint256 actualReceived = balAfter - balBefore;
+        if (actualReceived == 0) revert InvalidParameters();
+
+        escrows[escrowId].amount = actualReceived;
 
         emit Locked(
             escrowId,
             msg.sender,
             recipient,
             token,
-            amount,
+            actualReceived,
             sha256Hashlock,
             expiry,
             xcrTargetHandleOrPocket
@@ -213,7 +221,17 @@ contract CreditAtomicSwap {
         }
     }
 
+    function _balanceOf(address token, address account) private view returns (uint256) {
+        if (token.code.length == 0) revert InvalidParameters();
+        (bool ok, bytes memory ret) = token.staticcall(
+            abi.encodeWithSelector(0x70a08231, account)
+        );
+        if (!ok || ret.length < 32) revert TransferFailed();
+        return abi.decode(ret, (uint256));
+    }
+
     function _safeTransfer(address token, address to, uint256 value) private {
+        if (token.code.length == 0) revert InvalidParameters();
         (bool ok, bytes memory ret) = token.call(
             abi.encodeWithSelector(0xa9059cbb, to, value)
         );
@@ -221,6 +239,7 @@ contract CreditAtomicSwap {
     }
 
     function _safeTransferFrom(address token, address from, address to, uint256 value) private {
+        if (token.code.length == 0) revert InvalidParameters();
         (bool ok, bytes memory ret) = token.call(
             abi.encodeWithSelector(0x23b872dd, from, to, value)
         );

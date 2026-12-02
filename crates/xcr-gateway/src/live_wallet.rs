@@ -5,10 +5,10 @@
 //! zero-click stealth auto-sweeping, visual `@contacts`, QR checkout, and Bearer Cash Vouchers.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,47 @@ const LIVE_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const STEALTH_SWEEP_DEBOUNCE: Duration = Duration::from_millis(1_000);
 /// Smallest payment the shop covers the network fee for (0.01 XCR).
 const COVER_FEE_MIN_PAYMENT_BITS: u64 = 10_000;
+const MAX_UNLOCK_FAILURES_PER_WINDOW: u32 = 5;
+const UNLOCK_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const UNLOCK_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct UnlockRateLimiter {
+    attempts: HashMap<IpAddr, (u32, Instant)>,
+}
+
+impl UnlockRateLimiter {
+    fn check_allowed(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(&(fails, until)) = self.attempts.get(&ip) {
+            if now < until {
+                return fails < MAX_UNLOCK_FAILURES_PER_WINDOW;
+            }
+            self.attempts.remove(&ip);
+        }
+        true
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.attempts.len() >= 1_024 {
+            self.attempts.retain(|_, &mut (_, until)| now < until);
+        }
+        let entry = self
+            .attempts
+            .entry(ip)
+            .or_insert((0, now + UNLOCK_FAILURE_WINDOW));
+        if now >= entry.1 {
+            *entry = (0, now + UNLOCK_FAILURE_WINDOW);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_UNLOCK_FAILURES_PER_WINDOW {
+            entry.1 = now + UNLOCK_LOCKOUT_DURATION;
+        }
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.attempts.remove(&ip);
+    }
+}
 
 struct LiveWalletGateway {
     wallet_path: PathBuf,
@@ -73,6 +114,7 @@ struct LiveWalletGateway {
     last_stealth_sweep: Option<Instant>,
     webhook_url: Option<String>,
     webhook_secret: String,
+    unlock_limiter: UnlockRateLimiter,
 }
 
 impl LiveWalletGateway {
@@ -118,6 +160,7 @@ impl LiveWalletGateway {
                     last_stealth_sweep: None,
                     webhook_url: None,
                     webhook_secret: String::new(),
+                    unlock_limiter: UnlockRateLimiter::default(),
                 }),
                 Err(e) => Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -167,6 +210,15 @@ impl LiveWalletGateway {
         rendered_wallet_html: String,
     ) -> io::Result<Self> {
         if !xcr_sdk::is_current_seed(seed.as_bytes()) {
+            if network == NetworkProfile::Mainnet {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to run on Mainnet with wallet {}: seed was made by an earlier pre-2026-11-29 build and can be guessed. Move funds with `xcr-cli move-wallet`.",
+                        wallet_path.display()
+                    ),
+                ));
+            }
             println!(
                 "Warning: {} was made by an earlier build and its key can be guessed. Move its money with `xcr-cli move-wallet` before mainnet.",
                 wallet_path.display()
@@ -226,43 +278,68 @@ impl LiveWalletGateway {
             last_stealth_sweep: None,
             webhook_url: None,
             webhook_secret: String::new(),
+            unlock_limiter: UnlockRateLimiter::default(),
         })
     }
 
-    fn handle_unlock_or_encrypt(&mut self, password: &str) -> String {
+    fn handle_unlock_or_encrypt(
+        &mut self,
+        peer_ip: IpAddr,
+        password: &str,
+    ) -> (&'static str, String) {
+        let now = Instant::now();
+        if !self.unlock_limiter.check_allowed(peer_ip, now) {
+            return (
+                "429 Too Many Requests",
+                r#"{"ok":false,"error":"too many failed unlock attempts — wait 30 seconds"}"#
+                    .to_owned(),
+            );
+        }
         if password.is_empty() {
-            return r#"{"ok":false,"error":"enter a non-empty passphrase"}"#.to_owned();
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"enter a non-empty passphrase"}"#.to_owned(),
+            );
         }
         if let Some(ref current_seed) = self.unlocked_seed {
-            // Encrypt wallet on disk with `XCRENC01`!
-            let os_ent = xcr_crypto::os_random_32();
-            let h = domain_hash("XCR.GW.ENC_SALT.V1", &[&os_ent]).0;
-            let mut salt = [0u8; 16];
-            salt.copy_from_slice(&h[..16]);
+            // Encrypt wallet on disk with `XCRENC03` (`16 MiB` memory-hard KDF)!
+            let salt = xcr_crypto::os_random_16();
             match encrypt_wallet_seed(current_seed.master(), password, salt, 1) {
                 Ok(sealed) => {
                     if let Err(e) = fs::write(&self.wallet_path, sealed) {
-                        return format!(
-                            r#"{{"ok":false,"error":"{}"}}"#,
-                            json_escape(&e.to_string())
+                        return (
+                            "500 Internal Server Error",
+                            format!(
+                                r#"{{"ok":false,"error":"{}"}}"#,
+                                json_escape(&e.to_string())
+                            ),
                         );
                     }
                     self.encrypted_on_disk = true;
-                    r#"{"ok":true,"message":"✓ Wallet encrypted at rest with XCRENC01 memory-hard KDF"}"#
-                        .to_owned()
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"message":"✓ Wallet encrypted at rest with XCRENC03 16 MiB memory-hard KDF"}"#
+                            .to_owned(),
+                    )
                 }
-                Err(e) => format!(
-                    r#"{{"ok":false,"error":"{}"}}"#,
-                    json_escape(&e.to_string())
+                Err(e) => (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"ok":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    ),
                 ),
             }
         } else {
             let Ok(raw) = fs::read(&self.wallet_path) else {
-                return r#"{"ok":false,"error":"wallet file missing"}"#.to_owned();
+                return (
+                    "404 Not Found",
+                    r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
+                );
             };
             match open_wallet_bytes(&raw, Some(password)) {
                 Ok(seed) => {
-                    if let Ok(mut reloaded) = Self::from_unlocked(
+                    match Self::from_unlocked(
                         self.wallet_path.clone(),
                         seed,
                         is_encrypted_wallet_bytes(&raw),
@@ -272,16 +349,36 @@ impl LiveWalletGateway {
                         self.csrf_token.clone(),
                         self.rendered_wallet_html.clone(),
                     ) {
-                        reloaded.webhook_url = self.webhook_url.clone();
-                        reloaded.webhook_secret = self.webhook_secret.clone();
-                        *self = reloaded;
+                        Ok(mut reloaded) => {
+                            self.unlock_limiter.record_success(peer_ip);
+                            reloaded.webhook_url = self.webhook_url.clone();
+                            reloaded.webhook_secret = self.webhook_secret.clone();
+                            reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                            *self = reloaded;
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"message":"✓ Wallet unlocked"}"#.to_owned(),
+                            )
+                        }
+                        Err(e) => (
+                            "403 Forbidden",
+                            format!(
+                                r#"{{"ok":false,"error":"{}"}}"#,
+                                json_escape(&e.to_string())
+                            ),
+                        ),
                     }
-                    r#"{"ok":true,"message":"✓ Wallet unlocked"}"#.to_owned()
                 }
-                Err(e) => format!(
-                    r#"{{"ok":false,"error":"{}"}}"#,
-                    json_escape(&e.to_string())
-                ),
+                Err(e) => {
+                    self.unlock_limiter.record_failure(peer_ip, now);
+                    (
+                        "403 Forbidden",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    )
+                }
             }
         }
     }
@@ -360,14 +457,15 @@ impl LiveWalletGateway {
         )
     }
 
+    fn sidecar_path(&self, ext: &str) -> PathBuf {
+        xcr_cli::sidecar_path_for_network(&self.wallet_path, self.network, ext)
+    }
+
     fn history_json(&self) -> String {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"entries":[]}"#.to_owned();
         };
-        let log = EncryptedActivityLog::load(
-            &self.wallet_path.with_extension("history"),
-            seed.as_bytes(),
-        );
+        let log = EncryptedActivityLog::load(&self.sidecar_path("history"), seed.as_bytes());
         let items: Vec<String> = log
             .entries()
             .iter()
@@ -386,7 +484,7 @@ impl LiveWalletGateway {
     }
 
     fn contacts_json(&self) -> String {
-        let book = LocalHandleBook::load(&self.wallet_path.with_extension("aliases"));
+        let book = LocalHandleBook::load(&self.sidecar_path("aliases"));
         let items: Vec<String> = book
             .entries()
             .iter()
@@ -406,7 +504,7 @@ impl LiveWalletGateway {
         if clean_alias.is_empty() {
             return r#"{"saved":false,"error":"enter a contact name"}"#.to_owned();
         }
-        let book_path = self.wallet_path.with_extension("aliases");
+        let book_path = self.sidecar_path("aliases");
         let mut book = LocalHandleBook::load(&book_path);
         let resolved_uri = if StealthMetaAddress::from_uri(uri.trim()).is_some() {
             uri.trim().to_owned()
@@ -648,7 +746,7 @@ impl LiveWalletGateway {
                 );
                 self.last_stealth_sweep = None;
                 EncryptedActivityLog::append_and_persist(
-                    &self.wallet_path.with_extension("history"),
+                    &self.sidecar_path("history"),
                     master_seed,
                     "sent",
                     amount,
@@ -777,7 +875,7 @@ impl LiveWalletGateway {
                     claimed_count += 1;
                     claimed_sum = claimed_sum.saturating_add(claimed_amount);
                     EncryptedActivityLog::append_and_persist(
-                        &self.wallet_path.with_extension("history"),
+                        &self.sidecar_path("history"),
                         &master_seed,
                         "received",
                         claimed_amount,
@@ -908,7 +1006,7 @@ impl LiveWalletGateway {
                     Duration::from_millis(2_500),
                 );
                 EncryptedActivityLog::append_and_persist(
-                    &self.wallet_path.with_extension("history"),
+                    &self.sidecar_path("history"),
                     master_seed,
                     "voucher_out",
                     amount,
@@ -962,7 +1060,7 @@ impl LiveWalletGateway {
                 ..
             }) => {
                 EncryptedActivityLog::append_and_persist(
-                    &self.wallet_path.with_extension("history"),
+                    &self.sidecar_path("history"),
                     master_seed,
                     "voucher_in",
                     claimed_amount,
@@ -984,58 +1082,136 @@ impl LiveWalletGateway {
         }
     }
 
-    fn handle_recover(&mut self, phrase: &str) -> String {
+    fn is_wallet_encrypted_on_disk(&self) -> bool {
+        self.encrypted_on_disk
+            || fs::read(&self.wallet_path)
+                .map(|b| is_encrypted_wallet_bytes(&b))
+                .unwrap_or(false)
+    }
+
+    fn persist_seed_preserving_encryption(
+        &self,
+        seed: &[u8; 32],
+        password: Option<&str>,
+    ) -> Result<bool, (&'static str, String)> {
+        if self.network == NetworkProfile::Mainnet && !xcr_sdk::is_current_seed(seed) {
+            return Err((
+                "403 Forbidden",
+                r#"{"recovered":false,"ok":false,"error":"refusing to load a pre-2026-11-29 unmarked seed on Mainnet — move funds to a fresh wallet first"}"#.to_owned(),
+            ));
+        }
+        let existing_encrypted = self.is_wallet_encrypted_on_disk();
+        if let Some(pw) = password.filter(|p| !p.is_empty()) {
+            let sealed =
+                encrypt_wallet_seed(seed, pw, xcr_crypto::os_random_16(), 1).map_err(|e| {
+                    (
+                        "400 Bad Request",
+                        format!(
+                            r#"{{"recovered":false,"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    )
+                })?;
+            fs::write(&self.wallet_path, sealed).map_err(|e| {
+                (
+                    "500 Internal Server Error",
+                    format!(
+                        r#"{{"recovered":false,"ok":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    ),
+                )
+            })?;
+            Ok(true)
+        } else if existing_encrypted {
+            Err((
+                "403 Forbidden",
+                r#"{"recovered":false,"ok":false,"error":"existing wallet file is encrypted — supply a passphrase so it is not downgraded to plaintext","password_required":true}"#.to_owned(),
+            ))
+        } else {
+            write_plain_seed_file(&self.wallet_path, seed).map_err(|e| {
+                (
+                    "500 Internal Server Error",
+                    format!(
+                        r#"{{"recovered":false,"ok":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    ),
+                )
+            })?;
+            Ok(false)
+        }
+    }
+
+    fn handle_recover(&mut self, phrase: &str, password: Option<&str>) -> (&'static str, String) {
         let seed = match decode_mnemonic_24(phrase) {
             Ok(s) => s,
             Err(e) => {
-                return format!(
-                    r#"{{"recovered":false,"error":"{}"}}"#,
-                    json_escape(&e.to_string())
+                return (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"recovered":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    ),
                 );
             }
         };
-        if let Err(e) = write_plain_seed_file(&self.wallet_path, &seed) {
-            return format!(
-                r#"{{"recovered":false,"error":"{}"}}"#,
-                json_escape(&e.to_string())
-            );
-        }
-        if let Ok(mut reloaded) = Self::from_unlocked(
+        let encrypted_on_disk = match self.persist_seed_preserving_encryption(&seed, password) {
+            Ok(enc) => enc,
+            Err(resp) => return resp,
+        };
+        match Self::from_unlocked(
             self.wallet_path.clone(),
             ZeroizingSeed::new(seed),
-            false,
+            encrypted_on_disk,
             self.node_addr,
             self.network_label.clone(),
             self.network,
             self.csrf_token.clone(),
             self.rendered_wallet_html.clone(),
         ) {
-            reloaded.webhook_url = self.webhook_url.clone();
-            reloaded.webhook_secret = self.webhook_secret.clone();
-            *self = reloaded;
+            Ok(mut reloaded) => {
+                reloaded.webhook_url = self.webhook_url.clone();
+                reloaded.webhook_secret = self.webhook_secret.clone();
+                reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                *self = reloaded;
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"recovered":true,"encrypted_on_disk":{encrypted_on_disk},"pocket_address":"{}"}}"#,
+                        self.pocket_addr
+                    ),
+                )
+            }
+            Err(e) => (
+                "403 Forbidden",
+                format!(
+                    r#"{{"recovered":false,"error":"{}"}}"#,
+                    json_escape(&e.to_string())
+                ),
+            ),
         }
-        format!(
-            r#"{{"recovered":true,"pocket_address":"{}"}}"#,
-            self.pocket_addr
-        )
     }
 
-    /// The 24 recovery words, for `POST /api/backup`. Being unlocked isn't enough: the request
-    /// must come from the wallet page (`from_wallet_page`: it carried the session token), and if
-    /// the wallet has a password it must be typed again. The password is checked against the
-    /// wallet file, so it works whether the wallet is locked or not.
+    /// The 24 recovery words, for `POST /api/backup` and `POST /api/export-mnemonic`. Being
+    /// unlocked isn't enough: the request must carry the session CSRF token (`from_wallet_page`),
+    /// and if the wallet file is encrypted its passphrase must be supplied in the request body.
     fn handle_backup(&self, from_wallet_page: bool, password: &str) -> (&'static str, String) {
-        let refuse = |status, msg: &str| (status, format!(r#"{{"error":"{}"}}"#, json_escape(msg)));
+        let refuse = |status, msg: &str| {
+            (
+                status,
+                format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(msg)),
+            )
+        };
         let ask_password = |msg: &str| {
             (
                 "403 Forbidden",
-                format!(r#"{{"error":"{msg}","password_required":true}}"#),
+                format!(r#"{{"ok":false,"error":"{msg}","password_required":true}}"#),
             )
         };
         let words = |seed: &[u8; 32]| {
+            let m = encode_mnemonic_24(seed);
             (
                 "200 OK",
-                format!(r#"{{"words":"{}"}}"#, encode_mnemonic_24(seed)),
+                format!(r#"{{"words":"{m}","mnemonic":"{m}","ok":true}}"#),
             )
         };
         if !from_wallet_page {
@@ -1044,7 +1220,7 @@ impl LiveWalletGateway {
                 "Only the wallet page can show the recovery words.",
             );
         }
-        if !self.encrypted_on_disk {
+        if !self.is_wallet_encrypted_on_disk() {
             return match self.unlocked_seed {
                 Some(ref seed) => words(seed.master()),
                 None => refuse("403 Forbidden", "Unlock the wallet first."),
@@ -1065,28 +1241,67 @@ impl LiveWalletGateway {
         }
     }
 
-    fn handle_shamir_split(&self, k: u8, n: u8) -> String {
-        let Some(ref seed) = self.unlocked_seed else {
-            return r#"{"ok":false,"error":"unlock wallet first"}"#.to_owned();
+    fn handle_shamir_split(&self, k: u8, n: u8, password: &str) -> (&'static str, String) {
+        let verified_seed: ZeroizingSeed = if self.is_wallet_encrypted_on_disk() {
+            if password.is_empty() {
+                return (
+                    "403 Forbidden",
+                    r#"{"ok":false,"error":"wallet is encrypted — supply passphrase in JSON body to split shares","password_required":true}"#.to_owned(),
+                );
+            }
+            let Ok(raw) = fs::read(&self.wallet_path) else {
+                return (
+                    "500 Internal Server Error",
+                    r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
+                );
+            };
+            match open_wallet_bytes(&raw, Some(password)) {
+                Ok(s) => s,
+                Err(_) => {
+                    return (
+                        "403 Forbidden",
+                        r#"{"ok":false,"error":"incorrect wallet passphrase","password_required":true}"#.to_owned(),
+                    );
+                }
+            }
+        } else {
+            let Some(ref seed) = self.unlocked_seed else {
+                return (
+                    "403 Forbidden",
+                    r#"{"ok":false,"error":"unlock wallet first"}"#.to_owned(),
+                );
+            };
+            ZeroizingSeed::new(*seed.master())
         };
+
         let os_ent = xcr_crypto::os_random_32();
         let ent = domain_hash("XCR.GW.SHAMIR.V1", &[&os_ent]).0;
-        match split_secret_shamir(seed.master(), k, n, &ent) {
+        match split_secret_shamir(verified_seed.as_bytes(), k, n, &ent) {
             Ok(shares) => {
                 let items: Vec<String> = shares
                     .iter()
                     .map(|s| format!("\"{}\"", json_escape(&s.to_uri())))
                     .collect();
-                format!(r#"{{"ok":true,"shares":[{}]}}"#, items.join(","))
+                (
+                    "200 OK",
+                    format!(r#"{{"ok":true,"shares":[{}]}}"#, items.join(",")),
+                )
             }
-            Err(e) => format!(
-                r#"{{"ok":false,"error":"{}"}}"#,
-                json_escape(&e.to_string())
+            Err(e) => (
+                "400 Bad Request",
+                format!(
+                    r#"{{"ok":false,"error":"{}"}}"#,
+                    json_escape(&e.to_string())
+                ),
             ),
         }
     }
 
-    fn handle_shamir_combine(&mut self, raw_list: &str) -> String {
+    fn handle_shamir_combine(
+        &mut self,
+        raw_list: &str,
+        password: Option<&str>,
+    ) -> (&'static str, String) {
         let mut parsed = Vec::new();
         for tok in raw_list
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -1095,35 +1310,61 @@ impl LiveWalletGateway {
             match ShamirShare::from_uri(tok) {
                 Ok(s) => parsed.push(s),
                 Err(e) => {
-                    return format!(
-                        r#"{{"ok":false,"error":"{}"}}"#,
-                        json_escape(&e.to_string())
+                    return (
+                        "400 Bad Request",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
                     );
                 }
             }
         }
         match combine_secret_shamir(&parsed) {
             Ok(seed) => {
-                let _ = write_plain_seed_file(&self.wallet_path, seed.as_bytes());
-                if let Ok(mut reloaded) = Self::from_unlocked(
+                let encrypted_on_disk =
+                    match self.persist_seed_preserving_encryption(seed.as_bytes(), password) {
+                        Ok(enc) => enc,
+                        Err(resp) => return resp,
+                    };
+                match Self::from_unlocked(
                     self.wallet_path.clone(),
                     seed,
-                    false,
+                    encrypted_on_disk,
                     self.node_addr,
                     self.network_label.clone(),
                     self.network,
                     self.csrf_token.clone(),
                     self.rendered_wallet_html.clone(),
                 ) {
-                    reloaded.webhook_url = self.webhook_url.clone();
-                    reloaded.webhook_secret = self.webhook_secret.clone();
-                    *self = reloaded;
+                    Ok(mut reloaded) => {
+                        reloaded.webhook_url = self.webhook_url.clone();
+                        reloaded.webhook_secret = self.webhook_secret.clone();
+                        reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                        *self = reloaded;
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"ok":true,"encrypted_on_disk":{encrypted_on_disk},"pocket_address":"{}"}}"#,
+                                self.pocket_addr
+                            ),
+                        )
+                    }
+                    Err(e) => (
+                        "403 Forbidden",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    ),
                 }
-                format!(r#"{{"ok":true,"pocket_address":"{}"}}"#, self.pocket_addr)
             }
-            Err(e) => format!(
-                r#"{{"ok":false,"error":"{}"}}"#,
-                json_escape(&e.to_string())
+            Err(e) => (
+                "400 Bad Request",
+                format!(
+                    r#"{{"ok":false,"error":"{}"}}"#,
+                    json_escape(&e.to_string())
+                ),
             ),
         }
     }
@@ -1150,8 +1391,7 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"mandates":[]}"#.to_owned();
         };
-        let book =
-            SubscriptionBook::load(&self.wallet_path.with_extension("subs"), seed.as_bytes());
+        let book = SubscriptionBook::load(&self.sidecar_path("subs"), seed.as_bytes());
         let items: Vec<String> = book
             .mandates()
             .iter()
@@ -1182,7 +1422,7 @@ impl LiveWalletGateway {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let sub_path = self.wallet_path.with_extension("subs");
+        let sub_path = self.sidecar_path("subs");
         let mut book = SubscriptionBook::load(&sub_path, seed.as_bytes());
         let id = book.add_mandate(label.trim(), to.trim(), amount, interval_secs, now_unix);
         let _ = book.save(&sub_path, seed.as_bytes());
@@ -1193,7 +1433,7 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false}"#.to_owned();
         };
-        let sub_path = self.wallet_path.with_extension("subs");
+        let sub_path = self.sidecar_path("subs");
         let mut book = SubscriptionBook::load(&sub_path, seed.as_bytes());
         let ok = book.cancel(id);
         if ok {
@@ -1210,7 +1450,7 @@ impl LiveWalletGateway {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let sub_path = self.wallet_path.with_extension("subs");
+        let sub_path = self.sidecar_path("subs");
         let mut book = SubscriptionBook::load(&sub_path, &seed_bytes);
         let mut paid_count = 0usize;
         for m in book.due_mandates(now_unix) {
@@ -1273,10 +1513,7 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"paid":false}"#.to_owned();
         };
-        let log = EncryptedActivityLog::load(
-            &self.wallet_path.with_extension("history"),
-            seed.as_bytes(),
-        );
+        let log = EncryptedActivityLog::load(&self.sidecar_path("history"), seed.as_bytes());
         if !inv.is_empty()
             && let Some(hit) = log
                 .entries()
@@ -1324,7 +1561,7 @@ impl LiveWalletGateway {
                     format!("{} (fee covered)", req.invoice)
                 };
                 EncryptedActivityLog::append_and_persist(
-                    &self.wallet_path.with_extension("history"),
+                    &self.sidecar_path("history"),
                     &seed,
                     "received",
                     req.amount,
@@ -1689,6 +1926,31 @@ fn decode_hex32_gw(s: &str) -> Option<[u8; 32]> {
     hex_decode_array::<32>(s)
 }
 
+fn body_string_param(body: &str, key: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        xcr_sdk::checkout::json_string_field(trimmed, key)
+    } else {
+        query_param(trimmed, key).map(percent_decode)
+    }
+}
+
+fn body_u8_param(body: &str, key: &str) -> Option<u8> {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        let needle = format!("\"{key}\"");
+        let idx = trimmed.find(&needle)?;
+        let rest = trimmed[idx + needle.len()..]
+            .trim_start()
+            .strip_prefix(':')?
+            .trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u8>().ok()
+    } else {
+        query_param(trimmed, key).and_then(|v| v.parse::<u8>().ok())
+    }
+}
+
 fn write_plain_seed_file(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
     let mut out = Vec::with_capacity(40);
     out.extend_from_slice(&PLAIN_WALLET_MAGIC);
@@ -1795,12 +2057,16 @@ pub fn serve_live_wallet_gateway_full(
     let rendered_wallet_html = gw.rendered_wallet_html.clone();
     let relay_desk = std::sync::Arc::new(std::sync::Mutex::new(crate::relay::RelayDesk::new(
         node_addr,
-        Some(wallet_path.with_extension("relay-queue")),
+        Some(xcr_cli::sidecar_path_for_network(
+            wallet_path,
+            network,
+            "relay-queue",
+        )),
     )));
     crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else {
+    loop {
+        let Ok((mut stream, peer_addr)) = listener.accept() else {
             continue;
         };
         let _ = stream.set_nodelay(true);
@@ -1848,13 +2114,16 @@ pub fn serve_live_wallet_gateway_full(
                 continue;
             }
         }
-        // `/rpc` is for programs as well as the wallet page, so it takes no session token; the
-        // wallet check above already keeps other sites out of it.
+        // `/rpc` is for programs as well as the wallet page (stateless read + raw signed tx), and
+        // `Endpoint::Shop` `POST` routes (`/api/cover-fee`, `/api/receipt`) are customer-facing.
+        // Every mutating `Endpoint::Wallet` `POST` route MUST carry the server's `X-XCR-CSRF` /
+        // `X-XCR-Token` header regardless of whether `Origin` / `Sec-Fetch-Site` are omitted!
         if method == "POST"
+            && kind == Endpoint::Wallet
             && path != "/rpc"
             && !check_csrf_request_allowed(&req_text, &gw.csrf_token)
         {
-            let body = r#"{"accepted":false,"error":"blocked by CSRF / cross-origin protection"}"#;
+            let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
             write_http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -1924,9 +2193,7 @@ pub fn serve_live_wallet_gateway_full(
                 )
             }
             ("GET", "/api/receipts") => {
-                if check_csrf_request_allowed(&req_text, &gw.csrf_token)
-                    && req_text.to_ascii_lowercase().contains("\r\nx-xcr-token:")
-                {
+                if check_csrf_request_allowed(&req_text, &gw.csrf_token) {
                     (
                         "200 OK",
                         "application/json",
@@ -2038,27 +2305,29 @@ pub fn serve_live_wallet_gateway_full(
                 Cow::Owned(gw.handle_sub_run()),
             ),
             ("POST", "/api/shamir/split") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
                 let k = query_param(query, "k")
                     .and_then(|v| v.parse::<u8>().ok())
+                    .or_else(|| body_u8_param(raw_body, "k"))
                     .unwrap_or(2);
                 let n = query_param(query, "n")
                     .and_then(|v| v.parse::<u8>().ok())
+                    .or_else(|| body_u8_param(raw_body, "n"))
                     .unwrap_or(3);
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_shamir_split(k, n)),
-                )
+                let password = body_string_param(raw_body, "password").unwrap_or_default();
+                let (st, json) = gw.handle_shamir_split(k, n, &password);
+                (st, "application/json", Cow::Owned(json))
             }
             ("POST", "/api/shamir/combine") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
                 let s = query_param(query, "shares")
                     .map(percent_decode)
+                    .or_else(|| body_string_param(raw_body, "shares"))
                     .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_shamir_combine(&s)),
-                )
+                let pw = body_string_param(raw_body, "password")
+                    .or_else(|| query_param(query, "password").map(percent_decode));
+                let (st, json) = gw.handle_shamir_combine(&s, pw.as_deref());
+                (st, "application/json", Cow::Owned(json))
             }
             ("POST", "/api/cold/sign") => {
                 let u = query_param(query, "unsigned")
@@ -2340,28 +2609,25 @@ pub fn serve_live_wallet_gateway_full(
                 )
             }
             ("POST", "/api/wallet/unlock") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
                 let pw = query_param(query, "password")
                     .map(percent_decode)
+                    .or_else(|| body_string_param(raw_body, "password"))
                     .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_unlock_or_encrypt(&pw)),
-                )
+                let (st, json) = gw.handle_unlock_or_encrypt(peer_addr.ip(), &pw);
+                (st, "application/json", Cow::Owned(json))
             }
             ("GET", "/api/light-verify") => (
                 "200 OK",
                 "application/json",
                 Cow::Owned(gw.handle_light_verify()),
             ),
-            ("POST", "/api/backup") => {
-                let form = req_text
+            ("POST", "/api/backup") | ("POST", "/api/export-mnemonic") => {
+                let raw_body = req_text
                     .split_once("\r\n\r\n")
                     .map(|(_, b)| b.trim())
                     .unwrap_or("");
-                let password = query_param(form, "password")
-                    .map(percent_decode)
-                    .unwrap_or_default();
+                let password = body_string_param(raw_body, "password").unwrap_or_default();
                 let from_wallet_page = http_guard::has_session_token(&req_text, &gw.csrf_token);
                 let (status, json) = gw.handle_backup(from_wallet_page, &password);
                 (status, "application/json", Cow::Owned(json))
@@ -2372,14 +2638,15 @@ pub fn serve_live_wallet_gateway_full(
                 Cow::Borrowed(crate::BACKUP_NEEDS_POST),
             ),
             ("POST", "/api/recover") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
                 let words = query_param(query, "words")
                     .map(percent_decode)
+                    .or_else(|| body_string_param(raw_body, "words"))
                     .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(gw.handle_recover(&words)),
-                )
+                let pw = body_string_param(raw_body, "password")
+                    .or_else(|| query_param(query, "password").map(percent_decode));
+                let (st, json) = gw.handle_recover(&words, pw.as_deref());
+                (st, "application/json", Cow::Owned(json))
             }
             ("POST", "/api/pay") => {
                 let amount = parse_amount_or_chips(query, 100);
@@ -2433,9 +2700,6 @@ pub fn serve_live_wallet_gateway_full(
                 let credits = query_param(query, "credits")
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(50);
-                if gw.vault.balance.is_zero() {
-                    gw.vault.balance = Amount::from_credits(500).unwrap();
-                }
                 let res = match Amount::from_credits(credits).and_then(|amt| {
                     gw.vault
                         .queue_withdrawal(Address::from_bytes([0xee; 32]), amt, 1_000)
@@ -2485,7 +2749,6 @@ pub fn serve_live_wallet_gateway_full(
             return Ok(());
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2497,8 +2760,11 @@ mod tests {
         assert!(memo_names_reference("ORDER-1", "ORDER-1"));
         assert!(memo_names_reference("ORDER-1: Coffee", "ORDER-1"));
         assert!(memo_names_reference("ORDER-1 (fee covered)", "ORDER-1"));
+        assert!(memo_names_reference("ORDER-10", "ORDER-10"));
 
-        // The reported bug: a substring match let ORDER-1 see ORDER-10's payment.
+        // Substring collisions (`ORDER-100` vs `ORDER-10`, `ORDER-10` vs `ORDER-1`) must NOT match:
+        assert!(!memo_names_reference("ORDER-100", "ORDER-10"));
+        assert!(!memo_names_reference("ORDER-100: Coffee", "ORDER-10"));
         assert!(!memo_names_reference("ORDER-10", "ORDER-1"));
         assert!(!memo_names_reference("ORDER-10: Coffee", "ORDER-1"));
         assert!(!memo_names_reference("ORDER-10 (fee covered)", "ORDER-1"));

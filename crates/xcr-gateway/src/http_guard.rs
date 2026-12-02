@@ -6,19 +6,18 @@
 //! of two kinds:
 //!
 //! - **Shop endpoints** ([`Endpoint::Shop`]) are meant for customers: the pay-button script, payment
-//!   requests, QR codes, checkout status, the pay button, `/.well-known/xcr-pay.json` and covered
-//!   fees, plus the relay desk (`POST /api/relay`, `GET /api/relay-status`), which passes on
-//!   payments other people signed and holds no keys. They show only what a shop already gives its
-//!   customers, so any site may call them. The shop's own `GET`s carry
-//!   `Access-Control-Allow-Origin: *` so the pay button works on the shop's own site; the
-//!   others are called by wallet apps and SMS gateways, not browsers, and carry none. They answer
-//!   to any `Host`, because a shop may serve them under its own domain.
+//!   requests, QR codes, checkout status, the pay button, `/.well-known/xcr-pay.json`, covered
+//!   fees, customer receipts (`POST /api/receipt`, `GET /api/receipt-key`), proof of reserves
+//!   (`GET /api/reserves`), plus the relay desk (`POST /api/relay`, `GET /api/relay-status`), which
+//!   passes on payments other people signed and holds no keys. They show only what a shop already
+//!   gives its customers, so any site may call them. They answer to any `Host`, because a shop may
+//!   serve them under its own domain.
 //! - **Wallet endpoints** ([`Endpoint::Wallet`]) are everything else: the wallet page, balances,
 //!   history, contacts, recovery words, sending, and `/rpc`. Only the wallet page itself (same
-//!   origin) and programs that aren't browsers may use them. They never carry a CORS header, a
-//!   browser request from another site is refused before anything runs ([`cross_site`]), and the
-//!   `Host` header must name this computer ([`host_is_local`]) so a DNS-rebinding page can't pose
-//!   as the wallet's own origin.
+//!   origin) and authenticated local callers may use them. They never carry a CORS header, a
+//!   browser request from another site is refused before anything runs ([`cross_site`]), the
+//!   `Host` header must name loopback or `localhost` ([`host_is_local`]), and every mutating
+//!   wallet `POST` requires the server's `X-XCR-CSRF` / `X-XCR-Token` header.
 
 /// The kind of endpoint a request is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,12 +30,14 @@ pub(crate) enum Endpoint {
 }
 
 /// The `GET` endpoints a shop's customers call from other sites.
-const SHOP_GETS: [&str; 6] = [
+const SHOP_GETS: [&str; 8] = [
     "/embed/xcr-checkout.js",
     "/api/invoice-uri",
     "/api/qr.svg",
     "/api/checkout-status",
     "/api/pay-button",
+    "/api/receipt-key",
+    "/api/reserves",
     "/.well-known/xcr-pay.json",
 ];
 
@@ -44,6 +45,8 @@ const SHOP_GETS: [&str; 6] = [
 pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
     match method {
         "GET" if SHOP_GETS.contains(&path) => Endpoint::Shop { cors: true },
+        // A customer's wallet app or cross-origin checkout posts its encrypted receipt here.
+        "POST" if path == "/api/receipt" => Endpoint::Shop { cors: true },
         // A customer's wallet app (not a browser) posts its signed payment here.
         "POST" if path == "/api/cover-fee" => Endpoint::Shop { cors: false },
         // The relay desk passes on payments signed elsewhere and spends nothing of the wallet's
@@ -104,23 +107,26 @@ pub(crate) fn cross_site(raw_http: &str) -> bool {
     !(own("http://") || own("https://"))
 }
 
-/// True if the `Host` header names this computer by address: an IP address or `localhost`.
+/// True if the `Host` header names this computer strictly via loopback (`127.0.0.1` / `[::1]`)
+/// or `localhost`.
 ///
-/// A DNS-rebinding attack points the attacker's own domain at `127.0.0.1`, so the browser treats
-/// the wallet as part of the attacker's site and sends `Host: attacker.example`. Names can be
-/// rebound, IP addresses and `localhost` can't, so only those are accepted. The port isn't
-/// compared with the bound port: it can't be used for rebinding, and port forwarding (SSH,
-/// containers) legitimately changes it. A request with no `Host` is from a program (browsers
-/// always send one).
+/// Public or LAN IPv4/IPv6 literals and arbitrary hostnames are NEVER treated as local, preventing
+/// both DNS-rebinding attacks and accidental exposure if a wallet server is ever bound or proxied
+/// on a non-loopback interface.
 pub(crate) fn host_is_local(raw_http: &str) -> bool {
     let Some(host) = header(raw_http, "host") else {
         return true;
     };
+    if host.is_empty() {
+        return false;
+    }
     let name = if let Some(rest) = host.strip_prefix('[') {
         // `[::1]:8080`
         match rest.split_once(']') {
             Some((v6, port)) if port.is_empty() || port.strip_prefix(':').is_some_and(is_port) => {
-                return v6.parse::<std::net::Ipv6Addr>().is_ok();
+                return v6
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|ip| ip.is_loopback());
             }
             _ => return false,
         }
@@ -131,11 +137,10 @@ pub(crate) fn host_is_local(raw_http: &str) -> bool {
             None => host,
         }
     };
-    if name.parse::<std::net::Ipv4Addr>().is_ok() {
-        return true;
+    if let Ok(ip) = name.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
     }
-    let lower = name.to_ascii_lowercase();
-    lower == "localhost" || lower.ends_with(".localhost")
+    name.eq_ignore_ascii_case("localhost")
 }
 
 fn is_port(s: &str) -> bool {
@@ -146,7 +151,7 @@ fn is_port(s: &str) -> bool {
 pub(crate) fn refuse_wallet_request(raw_http: &str) -> Option<&'static str> {
     if !host_is_local(raw_http) {
         return Some(
-            "The wallet answers only at an IP address or localhost, for example http://127.0.0.1:8080.",
+            "The wallet answers only at loopback or localhost, for example http://127.0.0.1:8080.",
         );
     }
     if cross_site(raw_http) {
@@ -155,9 +160,14 @@ pub(crate) fn refuse_wallet_request(raw_http: &str) -> Option<&'static str> {
     None
 }
 
-/// True if the request carries this session's `X-XCR-Token`, which only the wallet page has.
+/// True if the request carries this session's `X-XCR-CSRF` (or `X-XCR-Token`) header matching
+/// `expected` in constant time.
 pub(crate) fn has_session_token(raw_http: &str, expected: &str) -> bool {
-    header(raw_http, "x-xcr-token")
+    if expected.is_empty() {
+        return false;
+    }
+    header(raw_http, "x-xcr-csrf")
+        .or_else(|| header(raw_http, "x-xcr-token"))
         .is_some_and(|t| xcr_crypto::ct_eq_slice(t.as_bytes(), expected.as_bytes()))
 }
 
@@ -172,9 +182,14 @@ mod tests {
     #[test]
     fn only_listed_customer_endpoints_are_shop_endpoints() {
         for p in SHOP_GETS {
-            assert_eq!(endpoint("GET", p), Endpoint::Shop { cors: true });
-            assert_eq!(endpoint("POST", p), Endpoint::Wallet);
+            assert_eq!(endpoint("GET", p), Endpoint::Shop { cors: true }, "{p}");
+            assert_eq!(endpoint("POST", p), Endpoint::Wallet, "{p}");
         }
+        assert_eq!(
+            endpoint("POST", "/api/receipt"),
+            Endpoint::Shop { cors: true }
+        );
+        assert_eq!(endpoint("GET", "/api/receipt"), Endpoint::Wallet);
         for (m, p) in [
             ("POST", "/api/cover-fee"),
             ("POST", "/api/relay"),
@@ -188,10 +203,12 @@ mod tests {
         for p in [
             "/",
             "/api/backup",
+            "/api/export-mnemonic",
             "/api/state",
             "/api/history",
             "/api/contacts",
             "/api/subs",
+            "/api/receipts",
             "/api/light-verify",
             "/rpc",
             "/api/checkout-status/",
@@ -239,20 +256,28 @@ mod tests {
     }
 
     #[test]
-    fn host_must_be_an_address_or_localhost() {
+    fn host_must_be_strictly_loopback_or_localhost() {
         for ok in [
             "127.0.0.1:8080",
             "127.0.0.1",
-            "192.168.1.20:8080",
             "[::1]:8080",
             "[::1]",
             "localhost:8080",
             "LOCALHOST",
-            "wallet.localhost:8080",
+            "localhost",
         ] {
             assert!(host_is_local(&req(&format!("Host: {ok}\r\n"))), "{ok}");
         }
         for bad in [
+            "8.8.8.8:8080",
+            "8.8.8.8",
+            "192.168.1.20:8080",
+            "10.0.0.1:8080",
+            "[2001:db8::1]:8080",
+            "[2606:4700:4700::1111]",
+            "[::]:8080",
+            "0.0.0.0:8080",
+            "wallet.localhost:8080",
             "evil.example:8080",
             "evil.example",
             "127.0.0.1.evil.example:8080",
@@ -269,10 +294,14 @@ mod tests {
     }
 
     #[test]
-    fn session_token_must_match() {
-        let r = req("X-XCR-Token: abc123\r\n");
-        assert!(has_session_token(&r, "abc123"));
-        assert!(!has_session_token(&r, "abc124"));
+    fn session_token_accepts_x_xcr_csrf_and_x_xcr_token() {
+        assert!(has_session_token(&req("X-XCR-CSRF: abc123\r\n"), "abc123"));
+        assert!(has_session_token(&req("X-XCR-Token: abc123\r\n"), "abc123"));
+        assert!(!has_session_token(&req("X-XCR-CSRF: abc124\r\n"), "abc123"));
+        assert!(!has_session_token(
+            &req("X-XCR-Token: abc124\r\n"),
+            "abc123"
+        ));
         assert!(!has_session_token(&req(""), "abc123"));
     }
 }

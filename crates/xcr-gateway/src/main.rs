@@ -3,7 +3,9 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{self, Command};
 
-use xcr_gateway::explorer::{default_explorer_seeds, serve_explorer};
+use xcr_gateway::explorer::{
+    explorer_seeds_for_network, explorer_snapshot_json_for_network, serve_explorer_for_network,
+};
 use xcr_gateway::live_wallet::serve_live_wallet_gateway_full;
 use xcr_gateway::serve_gateway;
 
@@ -24,7 +26,7 @@ fn main() {
     let mut relay_mode = false;
     let mut open_browser = false;
     let mut live_node_addr: Option<SocketAddr> = None;
-    // `--testnet` alone opens the wallet on the practice network.
+    // `--testnet` or `--mainnet` alone opens the live wallet on that network.
     let mut wallet_mode = false;
     let mut wallet_path: Option<PathBuf> = None;
     let mut password_opt: Option<String> = None;
@@ -36,6 +38,7 @@ fn main() {
     let mut network_label = String::from("Live P2P Mesh");
     // Which network the wallet is on: it picks the wallet's keys (`xcr_sdk::network_seed`).
     let mut network = xcr_consensus::NetworkProfile::Mainnet;
+    let mut explicit_network: Option<xcr_consensus::NetworkProfile> = None;
     let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
     let mut snapshot_path: Option<PathBuf> = None;
 
@@ -62,15 +65,20 @@ fn main() {
                 wallet_mode = true;
                 network_label = String::from("Global Public Testnet");
                 network = xcr_consensus::NetworkProfile::TestnetBeta;
+                explicit_network = Some(xcr_consensus::NetworkProfile::TestnetBeta);
                 i += 1;
             }
             "--devnet" => {
                 network = xcr_consensus::NetworkProfile::LocalDevnet;
+                explicit_network = Some(xcr_consensus::NetworkProfile::LocalDevnet);
                 network_label = String::from("Local devnet");
                 i += 1;
             }
             "--mainnet" => {
+                wallet_mode = true;
                 network = xcr_consensus::NetworkProfile::Mainnet;
+                explicit_network = Some(xcr_consensus::NetworkProfile::Mainnet);
+                network_label = String::from("Mainnet");
                 i += 1;
             }
             "--open" => {
@@ -159,15 +167,19 @@ fn main() {
         }
     };
 
+    // Explorer, snapshot, and relay honor `--mainnet` / `--testnet` / `--devnet` (defaulting to
+    // `TestnetBeta` when no network flag was passed).
+    let public_network = explicit_network.unwrap_or(xcr_consensus::NetworkProfile::TestnetBeta);
+
     // One-shot: probe the validators, write the public explorer JSON, exit. Used by the
     // scheduled GitHub Actions job that feeds the static explorer on GitHub Pages.
     if let Some(path) = snapshot_path {
         if custom_seeds.is_empty() {
-            custom_seeds = default_explorer_seeds()
+            custom_seeds = explorer_seeds_for_network(public_network)
                 .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
                 .collect();
         }
-        let json = xcr_gateway::explorer::explorer_snapshot_json(&custom_seeds);
+        let json = explorer_snapshot_json_for_network(&custom_seeds, public_network);
         if let Err(e) = std::fs::write(&path, json.as_bytes()) {
             eprintln!("failed to write {}: {e}", path.display());
             process::exit(1);
@@ -184,10 +196,21 @@ fn main() {
     let browser_url = format!("http://{actual}");
 
     if relay_mode {
-        let target_node =
-            live_node_addr.unwrap_or_else(|| xcr_consensus::TESTNET_SEED_NODES[0].parse().unwrap());
+        xcr_cli::set_cli_network(public_network);
+        let target_node = live_node_addr.unwrap_or_else(|| {
+            public_network
+                .seed_nodes()
+                .first()
+                .copied()
+                .unwrap_or("127.0.0.1:9500")
+                .parse()
+                .unwrap()
+        });
         println!("==========================================================================");
-        println!("  Credits (∀ / XCR) — Payment relay");
+        println!(
+            "  Credits (∀ / XCR) — Payment relay ({})",
+            public_network.chain_id()
+        );
         println!("  Passes signed payments on to : {target_node}");
         println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
         println!("==========================================================================");
@@ -200,19 +223,22 @@ fn main() {
 
     if explorer_mode {
         if custom_seeds.is_empty() {
-            custom_seeds = default_explorer_seeds()
+            custom_seeds = explorer_seeds_for_network(public_network)
                 .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
                 .collect();
         }
         println!("==========================================================================");
-        println!("  Credits (∀ / XCR) — Live Global Public Testnet Explorer");
+        println!(
+            "  Credits (∀ / XCR) — Live Explorer ({})",
+            public_network.chain_id()
+        );
         println!("  Gateway Build: {}", xcr_types::FULL_VERSION);
         println!("  Listening on : {browser_url}");
         println!("==========================================================================");
         if open_browser {
             try_open_browser(&browser_url);
         }
-        if let Err(err) = serve_explorer(listener, custom_seeds) {
+        if let Err(err) = serve_explorer_for_network(listener, custom_seeds, public_network) {
             eprintln!("explorer error: {err}");
             process::exit(1);
         }

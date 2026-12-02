@@ -91,7 +91,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
           <input type="text" id="stealthUri" readonly value="--" onclick="this.select()" class="mono" />
         </label>
         <div style="display:flex;gap:6px;">
-          <input type="password" id="walletPass" placeholder="Passphrase (XCRENC01 at-rest encryption)" />
+          <input type="password" id="walletPass" placeholder="Passphrase (XCRENC03 16 MiB at-rest encryption)" />
           <button class="sec" onclick="encryptOrUnlock()">Encrypt / Unlock</button>
           <button class="sec" onclick="lockWallet()">Lock</button>
         </div>
@@ -371,8 +371,14 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     const CSRF = "__XCR_CSRF_TOKEN__";
     let posWatchTimer = null;
 
-    function apiPost(url) {
-      return fetch(url, { method: 'POST', headers: { 'X-XCR-Token': CSRF } }).then(x => x.json());
+    function apiPost(url, jsonBody) {
+      const headers = { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF };
+      const init = { method: 'POST', headers };
+      if (jsonBody !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(jsonBody);
+      }
+      return fetch(url, init).then(x => x.json());
     }
 
     function showToast(msg) {
@@ -389,7 +395,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       document.getElementById('burnPill').textContent = `Burned: ${r.total_burned}`;
       const lp = document.getElementById('lockPill');
       if (r.locked) {
-        lp.textContent = '🔒 Locked (XCRENC01)';
+        lp.textContent = '🔒 Locked (XCRENC03)';
         lp.style.color = 'var(--gold)';
       } else {
         lp.textContent = r.encrypted_on_disk ? '🔓 Encrypted & Unlocked' : '🔓 Unlocked';
@@ -407,8 +413,8 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       (r.vault_pending || []).forEach(w => {
         const div = document.createElement('div');
         div.className = 'receipt';
-        div.innerHTML = `<div class="row"><span>#${w.id}: <b>${w.amount}</b></span>
-          <button class="warn" style="padding:4px 8px;font-size:11px;" onclick="cancelVault(${w.id})">Cancel</button></div>`;
+        div.innerHTML = `<div class="row"><span>#${esc(w.id)}: <b>${esc(w.amount)}</b></span>
+          <button class="warn" style="padding:4px 8px;font-size:11px;" onclick="cancelVault(${Number(w.id)})">Cancel</button></div>`;
         box.appendChild(div);
       });
 
@@ -417,27 +423,32 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       if (hist.entries && hist.entries.length > 0) {
         hbox.innerHTML = hist.entries.slice().reverse().map(e => `
           <div class="receipt">
-            <div class="row"><strong style="color:${e.kind.includes('in') || e.kind === 'received' ? 'var(--green)' : 'var(--gold)'}">${e.kind.toUpperCase()}</strong><span class="mono">${e.amount}</span></div>
-            ${e.memo ? `<div>Memo: <b>${e.memo}</b></div>` : ''}
-            <div class="mono" style="color:var(--muted)">${e.reference}</div>
+            <div class="row"><strong style="color:${String(e.kind).includes('in') || e.kind === 'received' ? 'var(--green)' : 'var(--gold)'}">${esc(String(e.kind).toUpperCase())}</strong><span class="mono">${esc(e.amount)}</span></div>
+            ${e.memo ? `<div>Memo: <b>${esc(e.memo)}</b></div>` : ''}
+            <div class="mono" style="color:var(--muted)">${esc(e.reference)}</div>
           </div>
         `).join('');
       }
 
       const cRes = await fetch('/api/contacts').then(x => x.json()).catch(() => ({ contacts: [] }));
       const cBox = document.getElementById('contactPills');
-      cBox.innerHTML = (cRes.contacts || []).map(c =>
-        `<span class="chip-btn" onclick="document.getElementById('payTo').value='@${c.alias}'">@${c.alias}</span>`
-      ).join('');
+      cBox.innerHTML = '';
+      (cRes.contacts || []).forEach(c => {
+        const span = document.createElement('span');
+        span.className = 'chip-btn';
+        span.textContent = `@${c.alias}`;
+        span.onclick = () => { document.getElementById('payTo').value = `@${c.alias}`; };
+        cBox.appendChild(span);
+      });
 
       const sRes = await fetch('/api/subs').then(x => x.json()).catch(() => ({ mandates: [] }));
       const sBox = document.getElementById('subsList');
       sBox.innerHTML = (sRes.mandates || []).map(m => `
         <div class="receipt">
-          <div class="row"><span><b>#${m.id} ${m.label}</b> (${m.amount})</span>
-            ${m.active ? `<button class="warn" style="padding:3px 8px;font-size:11px;" onclick="cancelSub(${m.id})">Cancel</button>` : '<span style="color:var(--muted)">Cancelled</span>'}
+          <div class="row"><span><b>#${esc(m.id)} ${esc(m.label)}</b> (${esc(m.amount)})</span>
+            ${m.active ? `<button class="warn" style="padding:3px 8px;font-size:11px;" onclick="cancelSub(${Number(m.id)})">Cancel</button>` : '<span style="color:var(--muted)">Cancelled</span>'}
           </div>
-          <div class="mono" style="color:var(--muted)">Cycles paid: ${m.cycles} · To: ${m.recipient}</div>
+          <div class="mono" style="color:var(--muted)">Cycles paid: ${esc(m.cycles)} · To: ${esc(m.recipient)}</div>
         </div>
       `).join('');
     }
@@ -518,13 +529,13 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       const box = document.getElementById('posResult');
       if (res.accepted) {
         box.innerHTML = `
-          <div style="color:var(--green);font-weight:700;">✓ 1-RTT FINALIZED (${res.latency_ms} ms | ${res.bulletproof_bytes}B Bulletproof)</div>
-          <div class="mono">Tx: ${res.tx_id.slice(0, 24)}...</div>
-          <div>Fee: <b>${res.fee_worker}</b> worker + <b>${res.fee_endurance}</b> endurance + <b>${res.fee_burned}</b> burned</div>
-          <div>Encrypted Memo: <b>${res.decrypted_invoice}</b></div>
+          <div style="color:var(--green);font-weight:700;">✓ 1-RTT FINALIZED (${esc(res.latency_ms)} ms | ${esc(res.bulletproof_bytes)}B Bulletproof)</div>
+          <div class="mono">Tx: ${esc(String(res.tx_id).slice(0, 24))}...</div>
+          <div>Fee: <b>${esc(res.fee_worker)}</b> worker + <b>${esc(res.fee_endurance)}</b> endurance + <b>${esc(res.fee_burned)}</b> burned</div>
+          <div>Encrypted Memo: <b>${esc(res.decrypted_invoice)}</b></div>
         `;
       } else {
-        box.innerHTML = `<div style="color:var(--danger);font-weight:700;">Rejected: ${res.error}</div>`;
+        box.innerHTML = `<div style="color:var(--danger);font-weight:700;">Rejected: ${esc(res.error)}</div>`;
       }
       await refresh();
     }
@@ -538,7 +549,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       document.getElementById('regQrImg').src = `/api/qr.svg?data=${encodeURIComponent(r.uri)}`;
       document.getElementById('regUriText').textContent = r.uri.slice(0, 52) + '…';
       document.getElementById('regQrWrap').style.display = 'block';
-      document.getElementById('regStatus').innerHTML = `<span style="color:var(--gold)">Watching 1-byte view tags for <b>${inv}</b> (${decodeURIComponent(amt)} XCR)...</span>`;
+      document.getElementById('regStatus').innerHTML = `<span style="color:var(--gold)">Watching 1-byte view tags for <b>${esc(inv)}</b> (${esc(decodeURIComponent(amt))} XCR)...</span>`;
       if (posWatchTimer) clearInterval(posWatchTimer);
       posWatchTimer = setInterval(async () => {
         const sc = await apiPost('/api/scan-stealth');
@@ -546,7 +557,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
           clearInterval(posWatchTimer);
           posWatchTimer = null;
           const note = (sc.memos && sc.memos.length) ? sc.memos.join(' · ') : inv;
-          document.getElementById('regStatus').innerHTML = `<div class="paid-banner">✓ PAID &amp; SETTLED: +${sc.amount}<br/><span class="mono">${note}</span></div>`;
+          document.getElementById('regStatus').innerHTML = `<div class="paid-banner">✓ PAID &amp; SETTLED: +${esc(sc.amount)}<br/><span class="mono">${esc(note)}</span></div>`;
           watchReceipt(inv);
           await refresh();
         }
@@ -570,7 +581,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function loadReceipts() {
-      const r = await fetch('/api/receipts', { headers: { 'X-XCR-Token': CSRF } }).then(x => x.json());
+      const r = await fetch('/api/receipts', { headers: { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF } }).then(x => x.json());
       const box = document.getElementById('receiptList');
       if (!r.receipts || r.receipts.length === 0) {
         box.innerHTML = `<span style="color:var(--muted)">${r.locked ? 'Unlock the wallet to see receipts.' : 'No receipts yet.'}</span>`;
@@ -612,7 +623,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       const pad = encodeURIComponent(document.getElementById('resPad').value || '0');
       const body = document.getElementById('resCsv').value;
       document.getElementById('resStatus').textContent = 'Building proofs…';
-      const res = await fetch(`/api/reserves/publish?label=${label}&pad=${pad}`, { method: 'POST', headers: { 'X-XCR-Token': CSRF }, body }).then(x => x.json());
+      const res = await fetch(`/api/reserves/publish?label=${label}&pad=${pad}`, { method: 'POST', headers: { 'X-XCR-CSRF': CSRF, 'X-XCR-Token': CSRF }, body }).then(x => x.json());
       if (res.accepted) {
         document.getElementById('resStatus').textContent = `✓ Published: ${res.assets} held covers ${res.customers} customers (${res.leaves} entries). Anyone can check /api/reserves.`;
         document.getElementById('resEntries').value = 'customer,entry\n' + res.entries.map(e => `${e.customer},${e.entry}`).join('\n');
@@ -649,11 +660,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
 
     async function revealBackup() {
       const pw = document.getElementById('walletPass').value;
-      const res = await fetch('/api/backup', {
-        method: 'POST',
-        headers: { 'X-XCR-Token': CSRF, 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'password=' + encodeURIComponent(pw),
-      }).then(x => x.json());
+      const res = await apiPost('/api/export-mnemonic', { password: pw });
       document.getElementById('walletPass').value = '';
       if (res.words) {
         document.getElementById('backupBox').value = res.words;
@@ -666,8 +673,9 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
     }
 
     async function restoreBackup() {
-      const w = encodeURIComponent(document.getElementById('backupBox').value);
-      const res = await apiPost(`/api/recover?words=${w}`);
+      const words = document.getElementById('backupBox').value;
+      const password = document.getElementById('walletPass').value;
+      const res = await apiPost('/api/recover', { words, password });
       document.getElementById('backupStatus').textContent = res.recovered
         ? `✓ Restored Pocket ${res.pocket_address}`
         : `Error: ${res.error}`;
@@ -712,12 +720,18 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       await refresh();
     }
     async function splitShamir() {
-      const r = await apiPost('/api/shamir/split?k=2&n=3');
-      if (r.ok) document.getElementById('shamirBox').value = r.shares.join('\n');
+      const password = document.getElementById('walletPass').value;
+      const r = await apiPost('/api/shamir/split', { k: 2, n: 3, password });
+      if (r.ok) {
+        document.getElementById('shamirBox').value = r.shares.join('\n');
+      } else {
+        showToast(r.error || 'Enter wallet passphrase first');
+      }
     }
     async function combineShamir() {
-      const s = encodeURIComponent(document.getElementById('shamirBox').value);
-      const r = await apiPost(`/api/shamir/combine?shares=${s}`);
+      const shares = document.getElementById('shamirBox').value;
+      const password = document.getElementById('walletPass').value;
+      const r = await apiPost('/api/shamir/combine', { shares, password });
       showToast(r.ok ? `✓ Reconstructed Pocket ${r.pocket_address}` : `Error: ${r.error}`);
       await refresh();
     }

@@ -122,18 +122,30 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
     }
 }
 
-fn build_explorer_json(seeds: &[(String, SocketAddr)]) -> String {
-    build_explorer_json_opts(seeds, true)
+fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) -> String {
+    build_explorer_json_opts(seeds, network, true)
 }
 
 /// The explorer JSON for publishing as a static file (`xcr-gateway --snapshot`): the same
 /// figures, without the validators' network addresses. The apps and nodes already know
 /// them, and a public page has no use for them.
 pub fn explorer_snapshot_json(seeds: &[(String, SocketAddr)]) -> String {
-    build_explorer_json_opts(seeds, false)
+    explorer_snapshot_json_for_network(seeds, NetworkProfile::TestnetBeta)
 }
 
-fn build_explorer_json_opts(seeds: &[(String, SocketAddr)], show_endpoints: bool) -> String {
+/// Builds the static explorer JSON snapshot for `network` (`Mainnet` or `TestnetBeta`).
+pub fn explorer_snapshot_json_for_network(
+    seeds: &[(String, SocketAddr)],
+    network: NetworkProfile,
+) -> String {
+    build_explorer_json_opts(seeds, network, false)
+}
+
+fn build_explorer_json_opts(
+    seeds: &[(String, SocketAddr)],
+    network: NetworkProfile,
+    show_endpoints: bool,
+) -> String {
     let mut probes: Vec<SeedProbe> = Vec::with_capacity(seeds.len());
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(seeds.len());
@@ -233,7 +245,7 @@ fn build_explorer_json_opts(seeds: &[(String, SocketAddr)], show_endpoints: bool
     format!(
         r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"online_validators":{},"total_validators":{},"nodes_online_now":{},"nodes_seen_24h":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}","validators":[{}]}}"#,
         now_unix,
-        NetworkProfile::TestnetBeta.chain_id(),
+        network.chain_id(),
         MAINNET_GENESIS_ISO8601,
         countdown_secs,
         online_probes.len(),
@@ -354,14 +366,31 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
 /// The public Testnet seed nodes monitored by `--explorer`, labelled by region. Both lists come
 /// from `xcr_consensus`, the only copy of the seed nodes.
 pub fn default_explorer_seeds() -> impl Iterator<Item = (&'static str, &'static str)> {
+    explorer_seeds_for_network(NetworkProfile::TestnetBeta)
+}
+
+/// Public seed nodes for `network` (`Mainnet` port `9500` or `TestnetBeta` port `9501`), labelled
+/// by region.
+pub fn explorer_seeds_for_network(
+    network: NetworkProfile,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
     xcr_consensus::SEED_NODE_REGIONS
         .iter()
         .copied()
-        .zip(xcr_consensus::TESTNET_SEED_NODES.iter().copied())
+        .zip(network.seed_nodes().iter().copied())
 }
 
 /// Runs the public read-only HTTP Testnet Explorer on `listener`.
 pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -> io::Result<()> {
+    serve_explorer_for_network(listener, seeds, NetworkProfile::TestnetBeta)
+}
+
+/// Runs the public read-only HTTP Explorer on `listener` for `network`.
+pub fn serve_explorer_for_network(
+    listener: TcpListener,
+    seeds: Vec<(String, SocketAddr)>,
+    network: NetworkProfile,
+) -> io::Result<()> {
     let mut cached_snapshot: Option<(Instant, String)> = None;
 
     for incoming in listener.incoming() {
@@ -369,8 +398,8 @@ pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -
             continue;
         };
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
         let Some(req) = read_http_request(&mut stream, 32_768) else {
             continue;
@@ -393,7 +422,7 @@ pub fn serve_explorer(listener: TcpListener, seeds: Vec<(String, SocketAddr)>) -
                 {
                     json.clone()
                 } else {
-                    let built = build_explorer_json(&seeds);
+                    let built = build_explorer_json(&seeds, network);
                     cached_snapshot = Some((Instant::now(), built.clone()));
                     built
                 };
@@ -680,6 +709,9 @@ cargo run --release -p xcr-node -- peer --testnet --bind 0.0.0.0:9501 --data-dir
 </div>
 
 <script>
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 function fmtCountdown(sec) {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
@@ -694,18 +726,20 @@ async function runInspect() {
   box.innerHTML = '<span style="color:var(--muted)">Querying 3-continent validator quorum &amp; verifying Merkle proof…</span>';
   const r = await fetch(`/api/inspect?q=${encodeURIComponent(q)}`).then(x => x.json());
   if (!r.found) {
-    box.innerHTML = `<span class="bad">Not Found:</span> <span style="color:var(--muted)">${r.error}</span>`;
+    box.innerHTML = `<span class="bad">Not Found:</span> <span style="color:var(--muted)">${escapeHtml(r.error)}</span>`;
   } else if (r.type === 'account') {
+    const regions = Array.isArray(r.regions) ? r.regions.map(escapeHtml).join(' · ') : '';
     box.innerHTML = `
-      <div class="ok" style="margin-bottom:6px">✓ Account Verified Across ${r.confirmed_continents} Continents (${r.regions.join(' · ')})</div>
-      <div>Pocket Address: <strong class="mono">${r.target}</strong> · Balance: <strong>${r.balance}</strong> · Nonce: <strong>${r.nonce}</strong></div>
-      <div class="mono" style="color:var(--muted);margin-top:4px">Merkle Inclusion Verified: ${r.merkle_verified} (${r.proof_bytes} bytes · Root ${r.authenticated_root})</div>
+      <div class="ok" style="margin-bottom:6px">✓ Account Verified Across ${escapeHtml(r.confirmed_continents)} Continents (${regions})</div>
+      <div>Pocket Address: <strong class="mono">${escapeHtml(r.target)}</strong> · Balance: <strong>${escapeHtml(r.balance)}</strong> · Nonce: <strong>${escapeHtml(r.nonce)}</strong></div>
+      <div class="mono" style="color:var(--muted);margin-top:4px">Merkle Inclusion Verified: ${escapeHtml(r.merkle_verified)} (${escapeHtml(r.proof_bytes)} bytes · Root ${escapeHtml(r.authenticated_root)})</div>
     `;
   } else {
+    const regions = Array.isArray(r.regions) ? r.regions.map(escapeHtml).join(' · ') : '';
     box.innerHTML = `
-      <div class="ok" style="margin-bottom:6px">✓ 1-RTT Finalized Transaction Confirmed Across ${r.confirmed_continents} Continents (${r.regions.join(' · ')})</div>
-      <div class="mono">Tx ID: <strong>${r.target}</strong></div>
-      <div class="mono" style="color:var(--muted);margin-top:4px">Epoch ${r.epoch} · State Root: ${r.state_root}</div>
+      <div class="ok" style="margin-bottom:6px">✓ 1-RTT Finalized Transaction Confirmed Across ${escapeHtml(r.confirmed_continents)} Continents (${regions})</div>
+      <div class="mono">Tx ID: <strong>${escapeHtml(r.target)}</strong></div>
+      <div class="mono" style="color:var(--muted);margin-top:4px">Epoch ${escapeHtml(r.epoch)} · State Root: ${escapeHtml(r.state_root)}</div>
     `;
   }
 }
@@ -731,18 +765,22 @@ async function refresh() {
     }
 
     const tbody = document.getElementById('v-rows');
-    tbody.innerHTML = d.validators.map(v => `
+    tbody.innerHTML = d.validators.map(v => {
+      const rootStr = String(v.state_root ?? '');
+      const shortRoot = `${rootStr.slice(0, 18)}…${rootStr.slice(-10)}`;
+      return `
       <tr>
-        <td><strong>${v.region}</strong><div class="mono" style="color:var(--muted)">${v.endpoint}</div></td>
+        <td><strong>${escapeHtml(v.region)}</strong><div class="mono" style="color:var(--muted)">${escapeHtml(v.endpoint ?? '')}</div></td>
         <td class="${v.online ? 'ok' : 'bad'}">${v.online ? 'ONLINE' : 'OFFLINE'}</td>
-        <td class="mono">${v.validator}</td>
-        <td class="mono">${v.epoch}</td>
-        <td class="mono">${v.online && v.connected_peers !== null ? v.connected_peers + ' online, ' + v.peers_seen_24h + ' today' : '—'}</td>
-        <td class="mono">${v.finalized_txs.toLocaleString()}</td>
-        <td class="mono">${v.online ? v.rtt_ms + ' ms' : '—'}</td>
-        <td class="mono" title="${v.state_root}">${v.state_root.slice(0, 18)}…${v.state_root.slice(-10)}</td>
+        <td class="mono">${escapeHtml(v.validator)}</td>
+        <td class="mono">${escapeHtml(v.epoch)}</td>
+        <td class="mono">${v.online && v.connected_peers !== null ? escapeHtml(v.connected_peers) + ' online, ' + escapeHtml(v.peers_seen_24h) + ' today' : '—'}</td>
+        <td class="mono">${Number(v.finalized_txs || 0).toLocaleString()}</td>
+        <td class="mono">${v.online ? escapeHtml(v.rtt_ms) + ' ms' : '—'}</td>
+        <td class="mono" title="${escapeHtml(rootStr)}">${escapeHtml(shortRoot)}</td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   } catch (_) {}
 }
 refresh();
@@ -772,6 +810,9 @@ mod tests {
         let (code_html, html) = http_request(addr, "GET", "/").unwrap();
         assert_eq!(code_html, 200);
         assert!(html.contains("Global Public Testnet Explorer"));
+        assert!(html.contains("function escapeHtml("));
+        assert!(!html.contains("${r.error}"));
+        assert!(!html.contains("${v.region}"));
 
         let (code_api, json) = http_request(addr, "GET", "/api/explorer").unwrap();
         assert_eq!(code_api, 200);
@@ -780,5 +821,19 @@ mod tests {
         assert!(json.contains(r#""nodes_online_now":"#));
         assert!(json.contains(r#""nodes_seen_24h":"#));
         assert!(json.contains(r#""validators":["#));
+    }
+
+    #[test]
+    fn explorer_mainnet_mode_uses_mainnet_seeds_and_chain_id() {
+        let mainnet_seeds: Vec<(&str, &str)> =
+            explorer_seeds_for_network(NetworkProfile::Mainnet).collect();
+        assert!(!mainnet_seeds.is_empty());
+        assert!(mainnet_seeds.iter().all(|(_, ep)| ep.ends_with(":9500")));
+
+        let snap = explorer_snapshot_json_for_network(
+            &[("Local".into(), "127.0.0.1:9".parse().unwrap())],
+            NetworkProfile::Mainnet,
+        );
+        assert!(snap.contains(r#""network":"xcr-mainnet-2027""#), "{snap}");
     }
 }
