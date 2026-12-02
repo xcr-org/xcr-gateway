@@ -5,7 +5,10 @@ Zero-dependency HTTP/JSON-RPC 2.0 Merchant POS server, live browser wallet, prac
 ## Related Repositories
 
 - **Core Protocol, Node, CLI & SDK:** [xcr-org/xcr-core](https://github.com/xcr-org/xcr-core)
-- **Desktop & Mobile Wallets (`xcr-ui`, `xcr-desktop`, `xcr-mobile`):** [xcr-org/xcr-apps](https://github.com/xcr-org/xcr-apps)
+- **Credits Desktop (Windows, macOS, Linux):** [xcr-org/xcr-desktop](https://github.com/xcr-org/xcr-desktop)
+- **Credits for iPhone & iPad (iOS):** [xcr-org/xcr-ios](https://github.com/xcr-org/xcr-ios)
+- **Credits for Android:** [xcr-org/xcr-android](https://github.com/xcr-org/xcr-android)
+- **Shared Design System & Mobile Engine (`xcr-ui`, `xcr-mobile`):** [xcr-org/xcr-ui](https://github.com/xcr-org/xcr-ui)
 - **Websites & Brand (`xcr-credits.com`, `.org`, `.dev`, `.net`):** [xcr-org/xcr-web](https://github.com/xcr-org/xcr-web)
 
 ## Build & Verify
