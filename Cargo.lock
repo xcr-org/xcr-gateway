@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "xcr-cli"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -20,7 +20,7 @@ dependencies = [
 [[package]]
 name = "xcr-consensus"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-os-rng",
  "xcr-types",
@@ -55,12 +55,12 @@ dependencies = [
 [[package]]
 name = "xcr-gpu-sys"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 
 [[package]]
 name = "xcr-net"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -71,7 +71,7 @@ dependencies = [
 [[package]]
 name = "xcr-node"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -88,12 +88,12 @@ dependencies = [
 [[package]]
 name = "xcr-os-rng"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 
 [[package]]
 name = "xcr-ponc"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "xcr-sdk"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -113,7 +113,7 @@ dependencies = [
 [[package]]
 name = "xcr-stark"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -122,7 +122,7 @@ dependencies = [
 [[package]]
 name = "xcr-storage"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
@@ -131,12 +131,12 @@ dependencies = [
 [[package]]
 name = "xcr-types"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 
 [[package]]
 name = "xcr-zk"
 version = "0.4.0"
-source = "git+https://github.com/xcr-org/xcr-credits.git?tag=core-0.4.121#4845707820b310a05440f22a4737463fe4b2503b"
+source = "git+https://github.com/xcr-org/xcr-core.git?tag=core-0.4.122#55ea8bbd3fcfe80d74a6527421e4f8722909b53a"
 dependencies = [
  "xcr-crypto",
  "xcr-types",
