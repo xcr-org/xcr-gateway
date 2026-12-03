@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! A shop's checkout covers its customer's network fee, end to end on a real daemon: the
 //! gateway hands out a covered payment link, the customer's wallet (the same code Credits
 //! Desktop and Credits Mobile run) signs the payment and posts it, and the gateway adds the fee

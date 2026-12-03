@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **Native `HTTP 402 Payment Required` & Model Context Protocol (`MCP`) Scoped AI-Agent Rails.**
 //!
 //! Enables autonomous AI agents and API providers to settle sub-second (`~150–250 ms`),

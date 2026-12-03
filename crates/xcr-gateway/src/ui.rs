@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Self-contained, zero-CDN HTML/CSS/JS Consumer Wallet (`Pocket & Vault` + 4-Dot Credchip),
 //! CSRF-Protected Keystore Lock/Unlock, Natural Decimal `XCR` Inputs, Automatic Stealth Sweep,
 //! Visual Contacts Book, Encrypted Activity Feed, Live QR Merchant POS, and Bearer Cash Vouchers.

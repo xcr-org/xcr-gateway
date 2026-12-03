@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **`JSON-RPC 2.0` Developer Endpoint** (`POST /rpc`).
 //!
 //! Lets Python, TypeScript, Go and Rust programs read the chain and submit signed transactions

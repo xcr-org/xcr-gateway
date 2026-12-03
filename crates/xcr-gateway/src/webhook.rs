@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **3-Line Embeddable `"Pay with Credits (∀)"` Web Checkout Widget** & **HMAC-Signed Merchant Webhooks**.
 //!
 //! Enables any indie game, SaaS, online store, or creator site to accept `~170 ms` zero-fee `XCR`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Who may call which gateway endpoint, and from where.
 //!
 //! The gateway holds a wallet, and it listens on the same computer as the owner's web browser.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Receipts, private refunds, travel-rule details and proof of reserves, end to end on a real
 //! daemon. The customer's side runs the same code as Credits Desktop and Credits Mobile
 //! (`xcr_cli::merchant`); the shop's side is the gateway's checkout and point of sale.

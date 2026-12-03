@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Live Network-Connected Consumer Wallet & Merchant POS Gateway (`xcr-gateway --testnet --wallet <PATH>`).
 //!
 //! Includes CSRF session-token protection (`X-XCR-Token`), `XCRENC01` memory-hard wallet lock/unlock,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Other websites open in the owner's browser must not be able to read or use the wallet.
 //!
 //! Before this was fixed, every `GET` answer carried `Access-Control-Allow-Origin: *` and

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! A wallet with no connection gets a payment to the network through a relay, end to end on a
 //! real daemon: as text messages posted to `xcr-gateway --relay` the way an SMS gateway posts
 //! them, and stored and forwarded while the node is unreachable.

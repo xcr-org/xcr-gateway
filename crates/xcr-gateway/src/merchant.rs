@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Receipts, travel-rule details, private refunds and proof of reserves for the live gateway's
 //! point of sale and checkout. The wallet logic is `xcr_cli::merchant`, shared with the apps.
 //!

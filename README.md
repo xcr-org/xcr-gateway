@@ -28,4 +28,4 @@ cargo test --workspace
 
 ## License
 
-Licensed under `AGPL-3.0-or-later` (see [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md)).
+Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`LICENSING.md`](LICENSING.md)); brand usage is governed by [`TRADEMARK.md`](TRADEMARK.md).

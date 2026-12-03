@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Read-Only Public Global Testnet Explorer (`xcr-gateway --explorer`).
 //!
 //! Polls live distributed validators over UDP (`NodeRpcRequest::GetNetworkTelemetry` with

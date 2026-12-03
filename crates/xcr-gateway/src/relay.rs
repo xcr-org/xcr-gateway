@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! **Relay desk**: passes signed payments on to the network for wallets that can't reach it
 //! themselves (`docs/OFFLINE.md`).
 //!
