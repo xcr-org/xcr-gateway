@@ -17,6 +17,10 @@
 //!    - Exposes a zero-dependency **Model Context Protocol (`MCP` `2025-03-26`)** JSON-RPC 2.0
 //!      tool server (`initialize`, `ping`, `tools/list`, `tools/call`) so Claude, Gemini, Codex,
 //!      or local agents can inspect budgets, evaluate `402` challenges, and pay per API call safely.
+//! 3. **Streams ([`crate::agent_stream`]):** a resource paid for while it streams, over one
+//!    payment channel. The agent's side is [`ScopedAgentPocket::open_stream_channel`] and
+//!    [`ScopedAgentPocket::sign_stream_voucher`]; the MCP tools are `xcr_stream_parse_challenge`,
+//!    `xcr_stream_open`, `xcr_stream_voucher` and `xcr_issue_stream_challenge`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
@@ -24,11 +28,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32};
-use xcr_sdk::ZeroizingSeed;
-use xcr_types::{Amount, Hash32};
+use xcr_sdk::{PayChanVoucher, ZeroizingSeed, hex_decode_array, sign_paychan_open};
+use xcr_types::{Address, Amount, Hash32};
+
+use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, StreamTerms};
 
 /// Maximum redeemed challenge / tx IDs kept in the anti-replay window before FIFO eviction.
 const MAX_REDEEMED_CHALLENGES: usize = 8_192;
+/// Most streaming channels a scoped agent keeps track of at once.
+pub const MAX_AGENT_STREAM_CHANNELS: usize = 16;
+/// How much longer than the seller's minimum an agent's channel runs.
+const AGENT_CHANNEL_EXTRA_SECS: u64 = 300;
 /// Default validity window (`300s` = 5 minutes) for an `HTTP 402` payment challenge.
 pub const DEFAULT_402_TTL_SECS: u64 = 300;
 
@@ -321,6 +331,20 @@ impl Default for ScopedAgentPolicy {
     }
 }
 
+/// A payment channel a scoped agent opened to pay for a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentStreamChannel {
+    pub channel_id: Hash32,
+    /// The seller's pocket address (64 hex digits).
+    pub payee: String,
+    pub deposit: Amount,
+    pub expiry_unix: u64,
+    /// The seller's terms when the channel was opened: every voucher is priced by these.
+    pub terms: StreamTerms,
+    /// The cumulative amount of the highest voucher signed so far, in bits.
+    pub signed_bits: u64,
+}
+
 /// Scoped AI-Agent wallet engine exposed to local MCP clients (`POST /mcp`).
 ///
 /// Holds only a dedicated agent seed (or limited delegate key), never the user's primary vault seed.
@@ -332,6 +356,7 @@ pub struct ScopedAgentPocket {
     pub calls_paid_today: u64,
     pub network: NetworkProfile,
     pub node_addr: SocketAddr,
+    stream_channels: Vec<AgentStreamChannel>,
 }
 
 impl ScopedAgentPocket {
@@ -349,6 +374,7 @@ impl ScopedAgentPocket {
             calls_paid_today: 0,
             network,
             node_addr,
+            stream_channels: Vec::new(),
         }
     }
 
@@ -467,11 +493,200 @@ impl ScopedAgentPocket {
     }
 }
 
+impl ScopedAgentPocket {
+    /// The agent's own pocket address, if a key is loaded: where its channels are paid from.
+    pub fn pocket_address(&self) -> Option<Address> {
+        self.agent_seed
+            .as_ref()
+            .map(|s| xcr_sdk::pocket_keypair(s.as_bytes()).address())
+    }
+
+    /// The fee an agent pays the network to open a channel.
+    pub fn stream_open_fee() -> Amount {
+        Amount::from_bits(xcr_types::MIN_BASE_FEE_BITS)
+    }
+
+    /// Whether opening a channel of `deposit` for `challenge` fits the agent's guardrails.
+    ///
+    /// A stream can cost at most its channel's deposit, so the deposit (plus the opening fee) is
+    /// what is checked against `max_per_call` and the day's budget: the whole of what the seller
+    /// could ever be paid, whatever is streamed.
+    pub fn check_stream_challenge(
+        &mut self,
+        challenge: &StreamChallenge,
+        deposit: Amount,
+        now: u64,
+    ) -> Result<(), String> {
+        if self.policy.paused {
+            return Err("agent spending policy is paused".to_owned());
+        }
+        if challenge.expires_unix <= now {
+            return Err("stream challenge has already expired".to_owned());
+        }
+        if challenge.network != self.network.chain_id() {
+            return Err(format!(
+                "stream challenge is for network {}, this agent is on {}",
+                challenge.network,
+                self.network.chain_id()
+            ));
+        }
+        challenge.terms.validate()?;
+        if deposit.bits() < challenge.min_deposit_bits {
+            return Err(format!(
+                "deposit {} is below the seller's minimum {}",
+                deposit.format_symbolic(),
+                Amount::from_bits(challenge.min_deposit_bits).format_symbolic()
+            ));
+        }
+        let total = deposit.saturating_add(Self::stream_open_fee());
+        if total > self.policy.max_per_call {
+            return Err(format!(
+                "channel deposit {} (plus fee) exceeds per-call cap {}",
+                deposit.format_symbolic(),
+                self.policy.max_per_call.format_symbolic()
+            ));
+        }
+        let rem = self.remaining_today(now);
+        if total > rem {
+            return Err(format!(
+                "channel deposit {} (plus fee) exceeds remaining daily agent budget {}",
+                deposit.format_symbolic(),
+                rem.format_symbolic()
+            ));
+        }
+        if !self.policy.allowed_recipients.is_empty()
+            && !self.policy.allowed_recipients.contains(&challenge.payee)
+        {
+            return Err("payee is not in agent's allowed_recipients list".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Signs the opening of a channel of `deposit` to the challenge's payee and returns the
+    /// request to post to the seller's `/api/402/stream/open`.
+    ///
+    /// The deposit and fee count against today's budget at once, in full: from here on the seller
+    /// can submit this open and hold the deposit until the channel expires, even if no voucher is
+    /// ever signed.
+    pub fn open_stream_channel(
+        &mut self,
+        challenge: &StreamChallenge,
+        deposit: Amount,
+        now: u64,
+    ) -> Result<StreamOpenRequest, String> {
+        self.check_stream_challenge(challenge, deposit, now)?;
+        let Some(ref seed) = self.agent_seed else {
+            return Err("no scoped agent key loaded".to_owned());
+        };
+        let payee = hex_decode_array::<32>(&challenge.payee)
+            .map(Address::from_bytes)
+            .ok_or("stream challenge payee is not a 64-hex pocket address")?;
+        if xcr_sdk::pocket_keypair(seed.as_bytes()).address() == payee {
+            return Err("refusing to open a channel to the agent's own pocket".to_owned());
+        }
+        self.stream_channels.retain(|c| c.expiry_unix > now);
+        if self.stream_channels.len() >= MAX_AGENT_STREAM_CHANNELS {
+            return Err("too many streaming channels are open; wait for one to expire".to_owned());
+        }
+        let fee = Self::stream_open_fee();
+        let expiry_unix = now
+            .saturating_add(challenge.min_channel_ttl_secs)
+            .saturating_add(AGENT_CHANNEL_EXTRA_SECS);
+        let salt = os_random_16();
+        let (_, payer_pubkey, channel_id, sig) =
+            sign_paychan_open(seed.as_bytes(), &payee, deposit, fee, expiry_unix, salt);
+        self.spent_today = self.spent_today.saturating_add(deposit).saturating_add(fee);
+        self.calls_paid_today = self.calls_paid_today.saturating_add(1);
+        self.stream_channels.push(AgentStreamChannel {
+            channel_id,
+            payee: challenge.payee.clone(),
+            deposit,
+            expiry_unix,
+            terms: challenge.terms,
+            signed_bits: 0,
+        });
+        Ok(StreamOpenRequest {
+            challenge_header: challenge.to_www_authenticate_header(),
+            payer_pubkey,
+            deposit,
+            fee,
+            expiry_unix,
+            salt,
+            sig,
+        })
+    }
+
+    /// The agent's record of a channel it opened.
+    pub fn stream_channel(&self, channel_id: &Hash32) -> Option<&AgentStreamChannel> {
+        self.stream_channels
+            .iter()
+            .find(|c| c.channel_id == *channel_id)
+    }
+
+    /// Signs the voucher that pays for `units_received` units of the stream on `channel_id`, at
+    /// the price agreed when the channel was opened: `cost(units_received)` in total, never more.
+    ///
+    /// The amount is worked out here, not taken from the caller, so a seller (or a confused
+    /// agent) cannot have a larger one signed. It must rise above the last voucher and stay
+    /// within the deposit and the seller's `max_units`.
+    pub fn sign_stream_voucher(
+        &mut self,
+        channel_id: &Hash32,
+        units_received: u64,
+        now: u64,
+    ) -> Result<PayChanVoucher, String> {
+        if self.policy.paused {
+            return Err("agent spending policy is paused".to_owned());
+        }
+        let Some(ref seed) = self.agent_seed else {
+            return Err("no scoped agent key loaded".to_owned());
+        };
+        let ch = self
+            .stream_channels
+            .iter_mut()
+            .find(|c| c.channel_id == *channel_id)
+            .ok_or("this agent did not open that channel")?;
+        if ch.expiry_unix <= now {
+            return Err("that channel has expired".to_owned());
+        }
+        if units_received > ch.terms.max_units {
+            return Err("more units than the stream's max_units".to_owned());
+        }
+        let cumulative = ch.terms.cost_bits(units_received);
+        if cumulative <= ch.signed_bits {
+            return Err("nothing new to pay for since the last voucher".to_owned());
+        }
+        if cumulative > ch.deposit.bits() {
+            return Err(format!(
+                "paying for {units_received} units would exceed the channel deposit {}",
+                ch.deposit.format_symbolic()
+            ));
+        }
+        ch.signed_bits = cumulative;
+        Ok(PayChanVoucher::sign_tick(
+            seed.as_bytes(),
+            *channel_id,
+            Amount::from_bits(cumulative),
+        ))
+    }
+}
+
 /// Handles a **Model Context Protocol (`MCP` JSON-RPC 2.0)** request on `POST /mcp`.
 pub fn handle_mcp_jsonrpc(
     raw_json: &str,
     agent: &mut ScopedAgentPocket,
     gate: &mut Http402Gate,
+) -> String {
+    handle_mcp_jsonrpc_with_streams(raw_json, agent, gate, None)
+}
+
+/// [`handle_mcp_jsonrpc`] for a gateway that also sells streams: `streams` issues the challenges
+/// of `xcr_issue_stream_challenge`.
+pub fn handle_mcp_jsonrpc_with_streams(
+    raw_json: &str,
+    agent: &mut ScopedAgentPocket,
+    gate: &mut Http402Gate,
+    streams: Option<&StreamHub>,
 ) -> String {
     let id_raw = extract_json_id(raw_json).unwrap_or_else(|| "null".to_owned());
     let Some(method) = extract_json_str(raw_json, "method") else {
@@ -490,11 +705,15 @@ pub fn handle_mcp_jsonrpc(
             format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#)
         }
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":[{},{},{},{}]}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":[{},{},{},{},{},{},{},{}]}}}}"#,
             r#"{"name":"xcr_agent_budget","description":"Inspect the scoped AI agent's remaining daily and per-call XCR budget.","inputSchema":{"type":"object","properties":{}}}"#,
             r#"{"name":"xcr_parse_402_challenge","description":"Parse a WWW-Authenticate: XCR-402 header and check whether it fits the agent's spending policy.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"}},"required":["www_authenticate"]}}"#,
             r#"{"name":"xcr_pay_402","description":"Pay an HTTP 402 XCR-402 challenge in ~200ms using the scoped agent key and return the Authorization header.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"}},"required":["www_authenticate"]}}"#,
             r#"{"name":"xcr_issue_402_challenge","description":"Issue a signed HTTP 402 XCR-402 challenge to monetize an agent tool or API endpoint.","inputSchema":{"type":"object","properties":{"resource":{"type":"string"},"amount_xcr":{"type":"string"}},"required":["resource","amount_xcr"]}}"#,
+            r#"{"name":"xcr_stream_parse_challenge","description":"Parse a WWW-Authenticate: XCR-402-Stream header: the unit, price per unit, voucher interval and credit window of a metered stream, what a channel of deposit_xcr would allow, and whether it fits the agent's spending policy.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"},"deposit_xcr":{"type":"string"}},"required":["www_authenticate","deposit_xcr"]}}"#,
+            r#"{"name":"xcr_stream_open","description":"Sign the opening of a payment channel of deposit_xcr for an XCR-402-Stream challenge with the scoped agent key. Returns open_request, the JSON body to POST to the seller's /api/402/stream/open. The deposit is the most the stream can ever cost.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"},"deposit_xcr":{"type":"string"}},"required":["www_authenticate","deposit_xcr"]}}"#,
+            r#"{"name":"xcr_stream_voucher","description":"Sign the channel voucher that pays for units_received units of a stream (the total received so far, not the units since the last voucher). Returns the xcrchan1_ voucher to POST to the seller's /api/402/stream/voucher?session=ID. Call it at least every voucher_interval_units units, only for units actually received.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"string"},"units_received":{"type":"integer"}},"required":["channel_id","units_received"]}}"#,
+            r#"{"name":"xcr_issue_stream_challenge","description":"Issue an XCR-402-Stream challenge for one of this gateway's metered stream resources.","inputSchema":{"type":"object","properties":{"resource":{"type":"string"}},"required":["resource"]}}"#,
         ),
         "tools/call" => {
             let Some(tool_name) = extract_json_str(raw_json, "name") else {
@@ -587,6 +806,110 @@ pub fn handle_mcp_jsonrpc(
                         ),
                     )
                 }
+                "xcr_stream_parse_challenge" | "xcr_stream_open" => {
+                    let Some(hdr) = extract_json_str(raw_json, "www_authenticate") else {
+                        return mcp_err(&id_raw, -32602, "missing www_authenticate");
+                    };
+                    let Some(ch) = StreamChallenge::parse_header(&hdr) else {
+                        return mcp_tool_err(
+                            &id_raw,
+                            "malformed WWW-Authenticate XCR-402-Stream header",
+                        );
+                    };
+                    let Some(deposit) = extract_json_str(raw_json, "deposit_xcr")
+                        .and_then(|s| xcr_sdk::parse_decimal_xcr(&s))
+                        .filter(|a| !a.is_zero())
+                    else {
+                        return mcp_tool_err(&id_raw, "invalid deposit_xcr decimal");
+                    };
+                    let terms = format!(
+                        r#""resource":"{}","payee":"{}","unit":"{}","price_pico_per_unit":{},"voucher_interval_units":{},"credit_units":{},"seller_max_unpaid_bits":{},"max_units":{},"deposit":"{}","units_deposit_pays_for":{},"buyer_max_spend":"{}""#,
+                        json_escape(&ch.resource),
+                        json_escape(&ch.payee),
+                        ch.terms.unit.as_str(),
+                        ch.terms.price_pico_per_unit,
+                        ch.terms.voucher_interval_units,
+                        ch.terms.credit_units,
+                        ch.max_unpaid_bits,
+                        ch.terms.max_units,
+                        deposit.format_symbolic(),
+                        ch.terms
+                            .units_covered(deposit.bits())
+                            .min(ch.terms.max_units),
+                        deposit
+                            .saturating_add(ScopedAgentPocket::stream_open_fee())
+                            .format_symbolic(),
+                    );
+                    if tool_name == "xcr_stream_parse_challenge" {
+                        let verdict = match agent.check_stream_challenge(&ch, deposit, now) {
+                            Ok(()) => r#""allowed":true"#.to_owned(),
+                            Err(reason) => {
+                                format!(r#""allowed":false,"reason":"{}""#, json_escape(&reason))
+                            }
+                        };
+                        return mcp_tool_ok(&id_raw, &format!("{{{verdict},{terms}}}"));
+                    }
+                    match agent.open_stream_channel(&ch, deposit, now) {
+                        Ok(req) => {
+                            let payee = hex_decode_array::<32>(&ch.payee)
+                                .map(Address::from_bytes)
+                                .unwrap_or_default();
+                            mcp_tool_ok(
+                                &id_raw,
+                                &format!(
+                                    r#"{{"opened":true,"channel_id":"{}","expiry_unix":{},"open_request":"{}",{terms}}}"#,
+                                    req.channel_id(&payee).to_hex(),
+                                    req.expiry_unix,
+                                    json_escape(&req.to_json()),
+                                ),
+                            )
+                        }
+                        Err(e) => mcp_tool_err(&id_raw, &e),
+                    }
+                }
+                "xcr_stream_voucher" => {
+                    let Some(channel_id) = extract_json_str(raw_json, "channel_id")
+                        .and_then(|s| hex_decode_array::<32>(&s))
+                        .map(Hash32::from_bytes)
+                    else {
+                        return mcp_err(&id_raw, -32602, "missing or malformed channel_id");
+                    };
+                    let Some(units) = extract_json_u64(raw_json, "units_received") else {
+                        return mcp_err(&id_raw, -32602, "missing units_received");
+                    };
+                    match agent.sign_stream_voucher(&channel_id, units, now) {
+                        Ok(v) => mcp_tool_ok(
+                            &id_raw,
+                            &format!(
+                                r#"{{"voucher":"{}","cumulative_bits":{},"units_paid_for":{units}}}"#,
+                                v.to_uri(),
+                                v.cumulative_amount.bits(),
+                            ),
+                        ),
+                        Err(e) => mcp_tool_err(&id_raw, &e),
+                    }
+                }
+                "xcr_issue_stream_challenge" => {
+                    let Some(resource) = extract_json_str(raw_json, "resource") else {
+                        return mcp_err(&id_raw, -32602, "missing resource");
+                    };
+                    match streams.and_then(|h| h.issue_challenge(&resource, now)) {
+                        Some(ch) => mcp_tool_ok(
+                            &id_raw,
+                            &format!(
+                                r#"{{"challenge_id":"{}","www_authenticate":"{}","expires_unix":{},"max_unpaid_bits":{}}}"#,
+                                json_escape(&ch.challenge_id),
+                                json_escape(&ch.to_www_authenticate_header()),
+                                ch.expires_unix,
+                                ch.max_unpaid_bits,
+                            ),
+                        ),
+                        None => mcp_tool_err(
+                            &id_raw,
+                            "this gateway has no stream resource of that name (see --stream)",
+                        ),
+                    }
+                }
                 _ => mcp_err(&id_raw, -32601, "unknown MCP tool"),
             }
         }
@@ -622,7 +945,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_kv_attributes(s: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse_kv_attributes(s: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -673,7 +996,7 @@ fn parse_kv_attributes(s: &str) -> BTreeMap<String, String> {
     out
 }
 
-fn escape_attr(s: &str) -> String {
+pub(crate) fn escape_attr(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
         .flat_map(|c| match c {
@@ -700,7 +1023,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let mut search_from = 0usize;
     while let Some(rel) = json[search_from..].find(&needle) {
@@ -727,6 +1050,25 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
                         out.push(c);
                     }
                 }
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+/// A whole-number field, written as a JSON number or as a string of digits.
+pub(crate) fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let after_key = search_from + rel + needle.len();
+        if let Some(after_colon) = json[after_key..].trim_start().strip_prefix(':') {
+            let val = after_colon.trim_start();
+            let val = val.strip_prefix('"').unwrap_or(val);
+            let digits: String = val.chars().take_while(char::is_ascii_digit).collect();
+            if !digits.is_empty() {
+                return digits.parse().ok();
             }
         }
         search_from = after_key;

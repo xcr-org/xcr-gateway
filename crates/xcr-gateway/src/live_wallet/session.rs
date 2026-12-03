@@ -81,6 +81,8 @@ impl LiveWalletGateway {
                         network,
                         node_addr,
                     ),
+                    stream_resources: Vec::new(),
+                    stream_hub: None,
                 }),
                 Err(e) => Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -212,6 +214,8 @@ impl LiveWalletGateway {
             issued_invoices: std::collections::BTreeMap::new(),
             http402_gate,
             agent_pocket,
+            stream_resources: Vec::new(),
+            stream_hub: None,
         })
     }
 
@@ -287,6 +291,8 @@ impl LiveWalletGateway {
                             reloaded.webhook_url = self.webhook_url.clone();
                             reloaded.webhook_secret = self.webhook_secret.clone();
                             reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                            reloaded.stream_resources = std::mem::take(&mut self.stream_resources);
+                            reloaded.stream_hub = self.stream_hub.take();
                             *self = reloaded;
                             (
                                 "200 OK",

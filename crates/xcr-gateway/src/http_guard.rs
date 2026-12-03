@@ -45,6 +45,19 @@ const SHOP_GETS: [&str; 10] = [
     "/.well-known/xcr-pay.json",
 ];
 
+/// What a buyer of a metered stream calls (`crate::agent_stream`).
+const STREAM_GETS: [&str; 3] = [
+    "/api/402/stream/challenge",
+    "/api/402/stream",
+    "/api/402/stream/status",
+];
+const STREAM_POSTS: [&str; 4] = [
+    "/api/402/stream/open",
+    "/api/402/stream/voucher",
+    "/api/402/stream",
+    "/api/402/stream/close",
+];
+
 /// Sorts a request into a shop or wallet endpoint. Anything not listed is a wallet endpoint.
 pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
     match method {
@@ -57,6 +70,11 @@ pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
         // (`crate::relay`).
         "POST" if path == "/api/relay" => Endpoint::Shop { cors: false },
         "GET" if path == "/api/relay-status" => Endpoint::Shop { cors: false },
+        // Metered streams (`crate::agent_stream`) are bought by programs, not by web pages, so
+        // they are open to any caller but carry no CORS header. A session id is the only key to
+        // a session, and a voucher is worth something only to this gateway.
+        "GET" if STREAM_GETS.contains(&path) => Endpoint::Shop { cors: false },
+        "POST" if STREAM_POSTS.contains(&path) => Endpoint::Shop { cors: false },
         _ => Endpoint::Wallet,
     }
 }
@@ -212,6 +230,13 @@ mod tests {
         ] {
             assert_eq!(endpoint(m, p), Endpoint::Shop { cors: false }, "{m} {p}");
         }
+        for p in STREAM_GETS {
+            assert_eq!(endpoint("GET", p), Endpoint::Shop { cors: false }, "{p}");
+        }
+        for p in STREAM_POSTS {
+            assert_eq!(endpoint("POST", p), Endpoint::Shop { cors: false }, "{p}");
+        }
+        assert_eq!(endpoint("GET", "/api/402/stream/open"), Endpoint::Wallet);
         assert_eq!(endpoint("GET", "/api/relay"), Endpoint::Wallet);
         assert_eq!(endpoint("POST", "/api/relay-status"), Endpoint::Wallet);
         assert_eq!(endpoint("POST", "/api/relayx"), Endpoint::Wallet);

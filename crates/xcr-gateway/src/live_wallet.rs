@@ -46,6 +46,7 @@ mod session;
 mod signing;
 mod state;
 mod stealth;
+mod streams;
 mod subscriptions;
 mod unlock_limiter;
 mod vouchers;
@@ -78,6 +79,21 @@ struct LiveWalletGateway {
     issued_invoices: std::collections::BTreeMap<String, u64>,
     http402_gate: crate::agent_pay::Http402Gate,
     agent_pocket: crate::agent_pay::ScopedAgentPocket,
+    /// The streams this gateway sells (`--stream`), and their sessions once the wallet is open.
+    stream_resources: Vec<crate::agent_stream::StreamResource>,
+    stream_hub: Option<std::sync::Arc<crate::agent_stream::StreamHub>>,
+}
+
+/// What a live gateway can be started with beyond its wallet, node and network.
+#[derive(Clone, Debug, Default)]
+pub struct LiveGatewayOptions {
+    /// The wallet file's passphrase, if it is encrypted.
+    pub initial_password: Option<String>,
+    pub webhook_url: Option<String>,
+    /// Must pass [`crate::webhook::check_webhook_secret`] when `webhook_url` is set.
+    pub webhook_secret: String,
+    /// Metered streams to sell (`crate::agent_stream`), each under its own name.
+    pub stream_resources: Vec<crate::agent_stream::StreamResource>,
 }
 
 /// Serves the Browser Wallet & Merchant POS Terminal connected to a live UDP `xcr-node` on
@@ -136,19 +152,65 @@ pub fn serve_live_wallet_gateway_full(
     webhook_url: Option<String>,
     webhook_secret: String,
 ) -> io::Result<()> {
+    serve_live_wallet_gateway_with_options(
+        listener,
+        wallet_path,
+        node_addr,
+        network_label,
+        network,
+        LiveGatewayOptions {
+            initial_password: initial_password.map(str::to_owned),
+            webhook_url,
+            webhook_secret,
+            stream_resources: Vec::new(),
+        },
+    )
+}
+
+/// Serves the live gateway with every option ([`LiveGatewayOptions`]): the wallet, the merchant
+/// checkout and webhooks, and any metered streams it sells.
+///
+/// Returns `InvalidInput`, without serving anything, for a webhook secret that fails
+/// [`crate::webhook::check_webhook_secret`] or a stream resource that fails
+/// [`crate::agent_stream::StreamResource::validate`] or repeats a name.
+pub fn serve_live_wallet_gateway_with_options(
+    listener: TcpListener,
+    wallet_path: &Path,
+    node_addr: SocketAddr,
+    network_label: String,
+    network: NetworkProfile,
+    options: LiveGatewayOptions,
+) -> io::Result<()> {
+    let LiveGatewayOptions {
+        initial_password,
+        webhook_url,
+        webhook_secret,
+        stream_resources,
+    } = options;
     if webhook_url.is_some() {
         crate::webhook::check_webhook_secret(&webhook_secret)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
+    for (i, res) in stream_resources.iter().enumerate() {
+        res.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if stream_resources[..i].iter().any(|r| r.name == res.name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("two streams are both called `{}`", res.name),
+            ));
+        }
+    }
     let mut gw = LiveWalletGateway::open(
         wallet_path,
-        initial_password,
+        initial_password.as_deref(),
         node_addr,
         network_label,
         network,
     )?;
     gw.webhook_url = webhook_url;
     gw.webhook_secret = webhook_secret;
+    gw.stream_resources = stream_resources;
     let rendered_wallet_html = gw.rendered_wallet_html.clone();
     let relay_desk = std::sync::Arc::new(std::sync::Mutex::new(crate::relay::RelayDesk::new(
         node_addr,
@@ -233,6 +295,69 @@ pub fn serve_live_wallet_gateway_full(
                 &extra_hdrs,
                 body.as_bytes(),
             );
+            continue;
+        }
+
+        // A metered stream (`crate::agent_stream`) is the one answer that is not written whole:
+        // its socket goes to a thread that passes the upstream on as vouchers pay for it, while
+        // this loop keeps serving (the vouchers arrive here, at `/api/402/stream/voucher`).
+        if path == "/api/402/stream" && (method == "GET" || method == "POST") {
+            let session = query_param(query, "session")
+                .map(percent_decode)
+                .unwrap_or_default();
+            let refuse = |stream: &mut std::net::TcpStream, status: &str, why: &str| {
+                let body = format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(why));
+                write_http_response(
+                    stream,
+                    status,
+                    "application/json",
+                    &extra_hdrs,
+                    body.as_bytes(),
+                );
+            };
+            let Some(hub) = gw.stream_hub() else {
+                refuse(
+                    &mut stream,
+                    "404 Not Found",
+                    "this gateway sells no streams",
+                );
+                continue;
+            };
+            if !crate::http::is_http_1_1(&req_text) {
+                refuse(
+                    &mut stream,
+                    "505 HTTP Version Not Supported",
+                    "a stream needs HTTP/1.1 (chunked transfer encoding)",
+                );
+                continue;
+            }
+            let res = match hub.begin_streaming(&session) {
+                Ok(res) => res,
+                Err(why) => {
+                    refuse(&mut stream, "409 Conflict", why);
+                    continue;
+                }
+            };
+            let method = method.to_owned();
+            let content_type = http_guard::header(&req_text, "content-type").map(str::to_owned);
+            let body = req_text
+                .split_once("\r\n\r\n")
+                .map_or("", |(_, b)| b)
+                .as_bytes()
+                .to_vec();
+            let headers = extra_hdrs.into_owned();
+            std::thread::spawn(move || {
+                crate::agent_stream::serve_stream(
+                    &hub,
+                    &session,
+                    &res,
+                    stream,
+                    &method,
+                    content_type.as_deref(),
+                    &body,
+                    &headers,
+                );
+            });
             continue;
         }
 
@@ -837,10 +962,12 @@ pub fn serve_live_wallet_gateway_full(
             }
             ("POST", "/mcp") => {
                 let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                let resp = crate::agent_pay::handle_mcp_jsonrpc(
+                let streams = gw.stream_hub();
+                let resp = crate::agent_pay::handle_mcp_jsonrpc_with_streams(
                     raw_body,
                     &mut gw.agent_pocket,
                     &mut gw.http402_gate,
+                    streams.as_deref(),
                 );
                 (
                     "200 OK",
@@ -943,6 +1070,59 @@ pub fn serve_live_wallet_gateway_full(
                         ),
                     ),
                 }
+            }
+            // Metered streams paid by channel vouchers (crate::agent_stream). The stream itself,
+            // `GET|POST /api/402/stream`, is answered above, from its own thread.
+            ("GET", "/api/402/stream/challenge") => {
+                let resource = query_param(query, "resource")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                match gw.stream_challenge(&resource) {
+                    Some(ch) => {
+                        extra_hdrs = Cow::Owned(format!(
+                            "{}WWW-Authenticate: {}\r\n",
+                            http_guard::response_headers(kind),
+                            ch.to_www_authenticate_header()
+                        ));
+                        (
+                            "402 Payment Required",
+                            "application/json; charset=utf-8",
+                            Cow::Owned(ch.to_json_body()),
+                        )
+                    }
+                    None => (
+                        "404 Not Found",
+                        "application/json",
+                        Cow::Borrowed(r#"{"ok":false,"error":"no stream of that name"}"#),
+                    ),
+                }
+            }
+            ("POST", "/api/402/stream/open") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let (st, json) = gw.handle_stream_open(raw_body);
+                (st, "application/json", Cow::Owned(json))
+            }
+            ("POST", "/api/402/stream/voucher") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let session = query_param(query, "session")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let (st, json) = gw.handle_stream_voucher(&session, raw_body);
+                (st, "application/json", Cow::Owned(json))
+            }
+            ("POST", "/api/402/stream/close") => {
+                let session = query_param(query, "session")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let (st, json) = gw.handle_stream_close(&session);
+                (st, "application/json", Cow::Owned(json))
+            }
+            ("GET", "/api/402/stream/status") => {
+                let session = query_param(query, "session")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let (st, json) = gw.handle_stream_status(&session);
+                (st, "application/json", Cow::Owned(json))
             }
             ("POST", "/api/shutdown") => {
                 should_shutdown = true;

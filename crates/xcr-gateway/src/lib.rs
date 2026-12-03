@@ -33,6 +33,7 @@
 //! `MobileLightClient` Merkle proofs, and `PersistentLedger` (`XCRWAL01`) crash-safe storage.
 
 pub mod agent_pay;
+pub mod agent_stream;
 pub mod explorer;
 mod http;
 mod http_guard;
@@ -48,7 +49,7 @@ pub(crate) use http::{
     HttpReadOutcome, check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode,
     query_param, read_http_request, write_http_response,
 };
-pub use http::{http_request, http_request_with_token};
+pub use http::{HttpResponseStream, http_exchange, http_request, http_request_with_token};
 pub use standalone::serve_gateway;
 
 /// `GET /api/backup` used to answer with the recovery words; now it only says how to ask.

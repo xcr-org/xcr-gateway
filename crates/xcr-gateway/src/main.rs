@@ -33,7 +33,7 @@ use std::process::{self, Command};
 use xcr_gateway::explorer::{
     explorer_seeds_for_network, explorer_snapshot_json_for_network, serve_explorer_for_network,
 };
-use xcr_gateway::live_wallet::serve_live_wallet_gateway_full;
+use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::serve_gateway;
 
 fn try_open_browser(url: &str) {
@@ -68,6 +68,8 @@ fn main() {
     let mut explicit_network: Option<xcr_consensus::NetworkProfile> = None;
     let mut custom_seeds: Vec<(String, SocketAddr)> = Vec::new();
     let mut snapshot_path: Option<PathBuf> = None;
+    // Metered streams sold for channel vouchers (`xcr_gateway::agent_stream`), one per `--stream`.
+    let mut stream_resources = Vec::new();
 
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
@@ -136,6 +138,19 @@ fn main() {
                 webhook_secret = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--stream" if i + 1 < args.len() => {
+                match xcr_gateway::agent_stream::StreamResource::parse_spec(&args[i + 1]) {
+                    Ok(res) => stream_resources.push(res),
+                    Err(e) => {
+                        eprintln!(
+                            "invalid --stream '{}': {e}\nExample: --stream v1/chat,unit=sse-event,price_pico=250000,interval=20,credit=40,max_units=100000,upstream=http://127.0.0.1:9000/v1/chat",
+                            args[i + 1]
+                        );
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--relay" => {
                 relay_mode = true;
                 i += 1;
@@ -166,7 +181,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
@@ -272,6 +287,15 @@ fn main() {
         return;
     }
 
+    if !stream_resources.is_empty()
+        && !(wallet_mode || live_node_addr.is_some() || wallet_path.is_some())
+    {
+        eprintln!(
+            "--stream needs the live wallet gateway: add --testnet, --mainnet, --node or --wallet."
+        );
+        process::exit(2);
+    }
+
     if wallet_mode || live_node_addr.is_some() || wallet_path.is_some() {
         let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
         // Without --node, the wallet's own list of nodes, saved beside it: the built-in seeds
@@ -290,15 +314,28 @@ fn main() {
         if open_browser {
             try_open_browser(&browser_url);
         }
-        if let Err(err) = serve_live_wallet_gateway_full(
+        for res in &stream_resources {
+            println!(
+                "  Metered stream : {} ({} pico-XCR per {}, voucher every {}, credit {})",
+                res.name,
+                res.terms.price_pico_per_unit,
+                res.terms.unit.as_str(),
+                res.terms.voucher_interval_units,
+                res.terms.credit_units
+            );
+        }
+        if let Err(err) = serve_live_wallet_gateway_with_options(
             listener,
             &w_path,
-            password_opt.as_deref(),
             target_node,
             network_label,
             network,
-            webhook_url,
-            webhook_secret,
+            LiveGatewayOptions {
+                initial_password: password_opt,
+                webhook_url,
+                webhook_secret,
+                stream_resources,
+            },
         ) {
             eprintln!("live wallet gateway error: {err}");
             process::exit(1);
