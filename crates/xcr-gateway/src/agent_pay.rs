@@ -18,16 +18,19 @@
 //!      tool server (`initialize`, `ping`, `tools/list`, `tools/call`) so Claude, Gemini, Codex,
 //!      or local agents can inspect budgets, evaluate `402` challenges, and pay per API call safely.
 //! 3. **Streams ([`crate::agent_stream`]):** a resource paid for while it streams, over one
-//!    payment channel. The agent's side is [`ScopedAgentPocket::open_stream_channel`] and
-//!    [`ScopedAgentPocket::sign_stream_voucher`]; the MCP tools are `xcr_stream_parse_challenge`,
-//!    `xcr_stream_open`, `xcr_stream_voucher` and `xcr_issue_stream_challenge`.
+//!    payment channel. The agent's side is [`ScopedAgentPocket::open_stream_channel`],
+//!    [`ScopedAgentPocket::sign_stream_voucher`] and, once a channel has expired,
+//!    [`ScopedAgentPocket::reclaim_stream_deposits`]; the MCP tools are
+//!    `xcr_stream_parse_challenge`, `xcr_stream_open`, `xcr_stream_voucher`, `xcr_stream_reclaim`
+//!    and `xcr_issue_stream_challenge`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32};
+use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{PayChanVoucher, ZeroizingSeed, hex_decode_array, sign_paychan_open};
 use xcr_types::{Address, Amount, Hash32};
 
@@ -37,8 +40,9 @@ use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, StreamT
 const MAX_REDEEMED_CHALLENGES: usize = 8_192;
 /// Most streaming channels a scoped agent keeps track of at once.
 pub const MAX_AGENT_STREAM_CHANNELS: usize = 16;
-/// How much longer than the seller's minimum an agent's channel runs.
-const AGENT_CHANNEL_EXTRA_SECS: u64 = 300;
+/// How much longer than the seller's minimum an agent's channel runs, unless
+/// [`ScopedAgentPocket::stream_channel_extra_secs`] says otherwise.
+pub const AGENT_CHANNEL_EXTRA_SECS: u64 = 300;
 /// Default validity window (`300s` = 5 minutes) for an `HTTP 402` payment challenge.
 pub const DEFAULT_402_TTL_SECS: u64 = 300;
 
@@ -338,6 +342,8 @@ pub struct AgentStreamChannel {
     /// The seller's pocket address (64 hex digits).
     pub payee: String,
     pub deposit: Amount,
+    /// When the agent signed the channel's opening: the day whose budget the deposit counts in.
+    pub opened_unix: u64,
     pub expiry_unix: u64,
     /// The seller's terms when the channel was opened: every voucher is priced by these.
     pub terms: StreamTerms,
@@ -356,6 +362,9 @@ pub struct ScopedAgentPocket {
     pub calls_paid_today: u64,
     pub network: NetworkProfile,
     pub node_addr: SocketAddr,
+    /// How much longer than the seller's minimum this agent's channels run: room for the open
+    /// to reach the seller before the channel is too short for it.
+    pub stream_channel_extra_secs: u64,
     stream_channels: Vec<AgentStreamChannel>,
 }
 
@@ -374,6 +383,7 @@ impl ScopedAgentPocket {
             calls_paid_today: 0,
             network,
             node_addr,
+            stream_channel_extra_secs: AGENT_CHANNEL_EXTRA_SECS,
             stream_channels: Vec::new(),
         }
     }
@@ -567,7 +577,8 @@ impl ScopedAgentPocket {
     ///
     /// The deposit and fee count against today's budget at once, in full: from here on the seller
     /// can submit this open and hold the deposit until the channel expires, even if no voucher is
-    /// ever signed.
+    /// ever signed. What was not spent is taken off again when the channel has expired and the
+    /// node has paid it back ([`Self::reclaim_stream_deposits`]).
     pub fn open_stream_channel(
         &mut self,
         challenge: &StreamChallenge,
@@ -584,14 +595,21 @@ impl ScopedAgentPocket {
         if xcr_sdk::pocket_keypair(seed.as_bytes()).address() == payee {
             return Err("refusing to open a channel to the agent's own pocket".to_owned());
         }
-        self.stream_channels.retain(|c| c.expiry_unix > now);
+        // A channel is kept while it runs, and after that for as long as its refund could
+        // still change today's budget.
+        let today = now / 86_400;
+        self.stream_channels
+            .retain(|c| c.expiry_unix > now || c.opened_unix / 86_400 == today);
         if self.stream_channels.len() >= MAX_AGENT_STREAM_CHANNELS {
-            return Err("too many streaming channels are open; wait for one to expire".to_owned());
+            return Err(
+                "too many streaming channels are open; wait for one to expire, or reclaim the expired ones"
+                    .to_owned(),
+            );
         }
         let fee = Self::stream_open_fee();
         let expiry_unix = now
             .saturating_add(challenge.min_channel_ttl_secs)
-            .saturating_add(AGENT_CHANNEL_EXTRA_SECS);
+            .saturating_add(self.stream_channel_extra_secs);
         let salt = os_random_16();
         let (_, payer_pubkey, channel_id, sig) =
             sign_paychan_open(seed.as_bytes(), &payee, deposit, fee, expiry_unix, salt);
@@ -601,6 +619,7 @@ impl ScopedAgentPocket {
             channel_id,
             payee: challenge.payee.clone(),
             deposit,
+            opened_unix: now,
             expiry_unix,
             terms: challenge.terms,
             signed_bits: 0,
@@ -669,6 +688,88 @@ impl ScopedAgentPocket {
             Amount::from_bits(cumulative),
         ))
     }
+
+    /// What the node says a channel that is past its expiry paid the seller in all, closing the
+    /// channel first if nobody has yet. `None` if the node has no such channel.
+    ///
+    /// Closing an expired channel needs no signature and pays the rest of the deposit back to
+    /// the payer (the seller's gateway normally does it; this works whoever did). The node's
+    /// answer for a channel that is already closed carries the settled amount, so that is the
+    /// answer waited for.
+    fn expired_channel_settled(&self, channel_id: &Hash32) -> Result<Option<Amount>, String> {
+        for _ in 0..2 {
+            let resp = rpc_call(
+                self.node_addr,
+                &NodeRpcRequest::ClosePayChannel {
+                    channel_id: *channel_id,
+                    cumulative_amount: Amount::ZERO,
+                    voucher_sig65: Vec::new(),
+                },
+                Duration::from_secs(8),
+            );
+            match resp {
+                Ok(NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    amount,
+                    message,
+                    ..
+                }) if message.contains("already closed") => return Ok(Some(amount)),
+                // Closed by this call: ask once more for what it settled at.
+                Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {}
+                Ok(NodeRpcResponse::ContractReceipt { message, .. })
+                    if message.contains("PayChan not found") =>
+                {
+                    return Ok(None);
+                }
+                Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
+                    return Err(format!("node refused to close the channel: {message}"));
+                }
+                Ok(_) => return Err("unexpected reply from the node".to_owned()),
+                Err(e) => return Err(format!("node unreachable: {e}")),
+            }
+        }
+        Err("the node closed the channel but does not report it closed".to_owned())
+    }
+
+    /// Takes the unspent part of expired channels' deposits off today's spending, so the budget
+    /// shows what streams actually cost. Returns the total the node paid back.
+    ///
+    /// For every channel of this agent that is past its expiry, the node is asked what the
+    /// channel paid the seller (and to close it, if it is still open); the deposit less that
+    /// amount is back in the agent's pocket. It is taken off `spent_today` if the channel was
+    /// opened today; a deposit from an earlier day is no longer in today's figure. The opening
+    /// fee is spent either way.
+    ///
+    /// A channel the node does not know is left counted in full: at `core-0.5.3` a signed
+    /// opening can be submitted at any time, so its deposit can still be taken into escrow. A
+    /// channel the node could not be asked about is left for the next call.
+    pub fn reclaim_stream_deposits(&mut self, now: u64) -> Amount {
+        self.roll_day(now);
+        let today = now / 86_400;
+        let mut returned = Amount::ZERO;
+        let mut kept = Vec::with_capacity(self.stream_channels.len());
+        for ch in std::mem::take(&mut self.stream_channels) {
+            if ch.expiry_unix > now {
+                kept.push(ch);
+                continue;
+            }
+            match self.expired_channel_settled(&ch.channel_id) {
+                Ok(Some(settled)) => {
+                    let unspent =
+                        Amount::from_bits(ch.deposit.bits().saturating_sub(settled.bits()));
+                    returned = returned.saturating_add(unspent);
+                    if ch.opened_unix / 86_400 == today {
+                        self.spent_today = Amount::from_bits(
+                            self.spent_today.bits().saturating_sub(unspent.bits()),
+                        );
+                    }
+                }
+                Ok(None) | Err(_) => kept.push(ch),
+            }
+        }
+        self.stream_channels = kept;
+        returned
+    }
 }
 
 /// Handles a **Model Context Protocol (`MCP` JSON-RPC 2.0)** request on `POST /mcp`.
@@ -705,7 +806,7 @@ pub fn handle_mcp_jsonrpc_with_streams(
             format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#)
         }
         "tools/list" => format!(
-            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":[{},{},{},{},{},{},{},{}]}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"tools":[{},{},{},{},{},{},{},{},{}]}}}}"#,
             r#"{"name":"xcr_agent_budget","description":"Inspect the scoped AI agent's remaining daily and per-call XCR budget.","inputSchema":{"type":"object","properties":{}}}"#,
             r#"{"name":"xcr_parse_402_challenge","description":"Parse a WWW-Authenticate: XCR-402 header and check whether it fits the agent's spending policy.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"}},"required":["www_authenticate"]}}"#,
             r#"{"name":"xcr_pay_402","description":"Pay an HTTP 402 XCR-402 challenge in ~200ms using the scoped agent key and return the Authorization header.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"}},"required":["www_authenticate"]}}"#,
@@ -713,6 +814,7 @@ pub fn handle_mcp_jsonrpc_with_streams(
             r#"{"name":"xcr_stream_parse_challenge","description":"Parse a WWW-Authenticate: XCR-402-Stream header: the unit, price per unit, voucher interval and credit window of a metered stream, what a channel of deposit_xcr would allow, and whether it fits the agent's spending policy.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"},"deposit_xcr":{"type":"string"}},"required":["www_authenticate","deposit_xcr"]}}"#,
             r#"{"name":"xcr_stream_open","description":"Sign the opening of a payment channel of deposit_xcr for an XCR-402-Stream challenge with the scoped agent key. Returns open_request, the JSON body to POST to the seller's /api/402/stream/open. The deposit is the most the stream can ever cost.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"},"deposit_xcr":{"type":"string"}},"required":["www_authenticate","deposit_xcr"]}}"#,
             r#"{"name":"xcr_stream_voucher","description":"Sign the channel voucher that pays for units_received units of a stream (the total received so far, not the units since the last voucher). Returns the xcrchan1_ voucher to POST to the seller's /api/402/stream/voucher?session=ID. Call it at least every voucher_interval_units units, only for units actually received.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"string"},"units_received":{"type":"integer"}},"required":["channel_id","units_received"]}}"#,
+            r#"{"name":"xcr_stream_reclaim","description":"For every streaming channel of this agent that has expired, ask the node what it paid the seller, close it if it is still open (which pays the rest of the deposit back), and take the unspent part off today's spending. Returns the amount returned and the budget left.","inputSchema":{"type":"object","properties":{}}}"#,
             r#"{"name":"xcr_issue_stream_challenge","description":"Issue an XCR-402-Stream challenge for one of this gateway's metered stream resources.","inputSchema":{"type":"object","properties":{"resource":{"type":"string"}},"required":["resource"]}}"#,
         ),
         "tools/call" => {
@@ -888,6 +990,19 @@ pub fn handle_mcp_jsonrpc_with_streams(
                         ),
                         Err(e) => mcp_tool_err(&id_raw, &e),
                     }
+                }
+                "xcr_stream_reclaim" => {
+                    let returned = agent.reclaim_stream_deposits(now);
+                    mcp_tool_ok(
+                        &id_raw,
+                        &format!(
+                            r#"{{"returned":"{}","returned_bits":{},"spent_today":"{}","remaining_today":"{}"}}"#,
+                            returned.format_symbolic(),
+                            returned.bits(),
+                            agent.spent_today.format_symbolic(),
+                            agent.remaining_today(now).format_symbolic(),
+                        ),
+                    )
                 }
                 "xcr_issue_stream_challenge" => {
                     let Some(resource) = extract_json_str(raw_json, "resource") else {
