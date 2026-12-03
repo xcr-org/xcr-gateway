@@ -17,7 +17,7 @@ Zero-dependency HTTP/JSON-RPC 2.0 Merchant POS server, live browser wallet, prac
 
 - **Zero External Crates:** `Cargo.lock` must contain **zero** `crates.io` (`registry+`) entries; all protocol crates come from a pinned `core-X.Y.Z` git tag on [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core).
 - **Security Hardening (`0.5.1+`):** Binds to `127.0.0.1:8080` by default; enforces loopback `Host` + `Sec-Fetch-Site` + `X-XCR-CSRF` / `X-XCR-Token` on wallet routes (`Access-Control-Allow-Origin: *` strictly limited to customer checkout endpoints); rejects `Transfer-Encoding` (`501`), malformed/conflicting `Content-Length` (`400`), and oversized bodies (`413`) without truncating payloads; and enforces exact `actualReceived >= amount` ERC-20 receipts in `swaps/CreditAtomicSwap.sol`.
-- **Independent Updates (Tier 1):** `xcr-gateway` updates never require a chain reset or validator upgrade. Note that adding a JSON-RPC method (`jsonrpc.rs`) or HTTP route (`live_wallet.rs` / `lib.rs`) requires a matching reference entry in [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) (`scripts/dev-site.rs`).
+- **Independent Updates (Tier 1):** `xcr-gateway` updates never require a chain reset or validator upgrade. Note that adding a JSON-RPC method (`jsonrpc.rs`) or HTTP route (`live_wallet.rs` / `standalone.rs`) requires a matching reference entry in [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) (`scripts/dev-site.rs`).
 
 ```bash
 # Confirm zero crates.io dependencies (must print nothing)

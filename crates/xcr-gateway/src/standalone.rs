@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The standalone gateway (`xcr-gateway` with no network, node or wallet flag): the wallet and
+//! POS page served over a chain the process runs itself, with nothing to connect to.
+
+mod runtime;
+
+use std::borrow::Cow;
+use std::io;
+use std::net::TcpListener;
+use std::path::Path;
+
+use xcr_consensus::EpochLifecycleEngine;
+use xcr_crypto::Keypair;
+use xcr_sdk::{
+    CreditWallet, PaymentRequestUri, QrCode, encode_mnemonic_24, format_well_known_pay_json,
+    parse_decimal_xcr,
+};
+use xcr_storage::PersistentLedger;
+use xcr_types::{Address, Amount};
+use xcr_zk::{AssociationTree, BlindedCommitment};
+
+use crate::BACKUP_NEEDS_POST;
+use crate::http::{
+    HttpReadOutcome, check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode,
+    query_param, read_http_request, write_http_response,
+};
+use crate::http_guard::{self, Endpoint};
+use crate::ui::WALLET_AND_POS_HTML;
+
+struct GatewayRuntime {
+    ledger: PersistentLedger,
+    lifecycle: EpochLifecycleEngine,
+    validators: Vec<(Address, Keypair)>,
+    wallet: CreditWallet,
+    merchant: CreditWallet,
+    clean_tree: AssociationTree,
+    clean_note: BlindedCommitment,
+}
+
+/// Starts the zero-dependency HTTP/1.1 Consumer Wallet & Merchant POS server on `listener`.
+pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
+    let mut rt = GatewayRuntime::open(data_dir)?;
+    let csrf_token = generate_csrf_token();
+    let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
+
+    loop {
+        let (mut stream, peer_addr) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let req_text = match read_http_request(&mut stream, 16_384) {
+            HttpReadOutcome::Empty => continue,
+            HttpReadOutcome::Reject(status, why) => {
+                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+                write_http_response(&mut stream, status, "application/json", "", body.as_bytes());
+                continue;
+            }
+            HttpReadOutcome::Request(s) => s,
+        };
+        let first_line = req_text.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let full_target = parts.next().unwrap_or("/");
+        let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
+
+        let kind = http_guard::endpoint(method, path);
+        let extra_hdrs = http_guard::response_headers(kind);
+        if kind == Endpoint::Wallet
+            && let Some(why) =
+                http_guard::refuse_wallet_request_from(&req_text, Some(peer_addr.ip()))
+        {
+            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                extra_hdrs,
+                body.as_bytes(),
+            );
+            continue;
+        }
+        if method == "POST"
+            && kind == Endpoint::Wallet
+            && !check_csrf_request_allowed(&req_text, &csrf_token)
+        {
+            let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                extra_hdrs,
+                body.as_bytes(),
+            );
+            continue;
+        }
+
+        let mut should_shutdown = false;
+        let (status, content_type, body): (&str, &str, Cow<'_, str>) = match (method, path) {
+            ("GET", "/") => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                Cow::Borrowed(&rendered_wallet_html),
+            ),
+            ("GET", "/embed/xcr-checkout.js") => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                Cow::Borrowed(crate::webhook::EMBED_CHECKOUT_JS),
+            ),
+            ("GET", "/api/checkout-status") => (
+                "200 OK",
+                "application/json",
+                Cow::Borrowed(r#"{"paid":false}"#),
+            ),
+            ("GET", "/.well-known/xcr-pay.json") => (
+                "200 OK",
+                "application/json",
+                Cow::Owned(format_well_known_pay_json(
+                    "merchant",
+                    &rt.merchant.stealth_meta_address(),
+                    "xcr-local-gateway",
+                )),
+            ),
+            ("GET", "/api/qr.svg") => {
+                let data = query_param(query, "data")
+                    .map(percent_decode)
+                    .unwrap_or_else(|| rt.wallet.stealth_meta_address().to_uri());
+                match QrCode::encode_str(&data) {
+                    Ok(qr) => (
+                        "200 OK",
+                        "image/svg+xml; charset=utf-8",
+                        Cow::Owned(qr.to_svg(4)),
+                    ),
+                    Err(e) => (
+                        "400 Bad Request",
+                        "application/json",
+                        Cow::Owned(format!(r#"{{"error":"{}"}}"#, json_escape(&e.to_string()))),
+                    ),
+                }
+            }
+            ("GET", "/api/invoice-uri") => {
+                let chips = query_param(query, "chips")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(100);
+                let inv = query_param(query, "invoice")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let memo = query_param(query, "memo")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let req = PaymentRequestUri::new(rt.merchant.stealth_meta_address().to_uri())
+                    .with_amount(Amount::from_chips(chips).unwrap_or(Amount::ZERO))
+                    .with_invoice(inv.clone())
+                    .with_memo(memo);
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(format!(
+                        r#"{{"uri":"{}","invoice":"{}"}}"#,
+                        json_escape(&req.to_uri()),
+                        json_escape(&inv)
+                    )),
+                )
+            }
+            // The demo wallet has no password; the session token shows the wallet page asked.
+            ("POST", "/api/backup") if http_guard::has_session_token(&req_text, &csrf_token) => (
+                "200 OK",
+                "application/json",
+                Cow::Owned(format!(
+                    r#"{{"words":"{}"}}"#,
+                    encode_mnemonic_24(&[0x51; 32])
+                )),
+            ),
+            ("POST", "/api/backup") => (
+                "403 Forbidden",
+                "application/json",
+                Cow::Borrowed(r#"{"error":"Only the wallet page can show the recovery words."}"#),
+            ),
+            ("GET", "/api/backup") => (
+                "405 Method Not Allowed",
+                "application/json",
+                Cow::Borrowed(BACKUP_NEEDS_POST),
+            ),
+            ("GET", "/api/state") => ("200 OK", "application/json", Cow::Owned(rt.state_json())),
+            ("GET", "/api/history") => (
+                "200 OK",
+                "application/json",
+                Cow::Borrowed(r#"{"entries":[]}"#),
+            ),
+            ("GET", "/api/contacts") => (
+                "200 OK",
+                "application/json",
+                Cow::Borrowed(r#"{"contacts":[]}"#),
+            ),
+            ("GET", "/api/light-verify") => (
+                "200 OK",
+                "application/json",
+                Cow::Owned(rt.handle_light_verify()),
+            ),
+            ("POST", "/api/pay") => {
+                let chips = if let Some(amt_s) = query_param(query, "amount")
+                    && let Some(parsed) = parse_decimal_xcr(&percent_decode(amt_s))
+                {
+                    (parsed.bits() / 10_000).max(1)
+                } else {
+                    query_param(query, "chips")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(100)
+                };
+                let invoice = query_param(query, "invoice")
+                    .map(percent_decode)
+                    .unwrap_or_else(|| "POS-0001".to_owned());
+                let regulated = query_param(query, "regulated") != Some("0");
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(rt.handle_pay(chips, &invoice, regulated)?),
+                )
+            }
+            ("POST", "/api/mine-epoch") => (
+                "200 OK",
+                "application/json",
+                Cow::Owned(rt.handle_mine_epoch()?),
+            ),
+            ("POST", "/api/faucet") => (
+                "200 OK",
+                "application/json",
+                Cow::Owned(rt.handle_faucet()?),
+            ),
+            ("POST", "/api/scan-stealth") => (
+                "200 OK",
+                "application/json",
+                Cow::Borrowed(r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR"}"#),
+            ),
+            ("POST", "/api/vault/queue") => {
+                let credits = query_param(query, "credits")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(50);
+                let res = match Amount::from_credits(credits).and_then(|amt| {
+                    rt.wallet
+                        .queue_vault_withdrawal(Address::from_bytes([0xee; 32]), amt, 1_000)
+                        .ok()
+                }) {
+                    Some(wid) => Cow::Owned(format!(r#"{{"queued":true,"id":{wid}}}"#)),
+                    None => Cow::Borrowed(r#"{"queued":false}"#),
+                };
+                ("200 OK", "application/json", res)
+            }
+            ("POST", "/api/vault/cancel") => {
+                let id = query_param(query, "id")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(1);
+                let res = match rt.wallet.emergency_cancel_vault_withdrawal(id) {
+                    Ok(restored) => {
+                        Cow::Owned(format!(r#"{{"cancelled":true,"restored":"{}"}}"#, restored))
+                    }
+                    Err(_) => Cow::Borrowed(r#"{"cancelled":false}"#),
+                };
+                ("200 OK", "application/json", res)
+            }
+            ("POST", "/api/shutdown") => {
+                should_shutdown = true;
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Borrowed(r#"{"shutdown":true}"#),
+                )
+            }
+            _ => (
+                "404 Not Found",
+                "application/json",
+                Cow::Borrowed(r#"{"error":"not found"}"#),
+            ),
+        };
+
+        write_http_response(
+            &mut stream,
+            status,
+            content_type,
+            extra_hdrs,
+            body.as_bytes(),
+        );
+
+        if should_shutdown {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::thread;
+
+    use crate::http::{http_request, http_request_with_token};
+
+    #[test]
+    fn web_wallet_and_merchant_pos_gateway_end_to_end_over_tcp() {
+        let mut dir = env::temp_dir();
+        dir.push(format!("xcr_gateway_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_dir = dir.clone();
+        let handle = thread::spawn(move || serve_gateway(listener, &srv_dir).unwrap());
+
+        let (code_ui, html) = http_request(addr, "GET", "/").unwrap();
+        assert_eq!(code_ui, 200);
+        assert!(html.contains("Credits (∀ / XCR) Wallet"));
+        let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
+        let csrf = &html[tok_idx..tok_idx + 32];
+
+        let (code_st, st_json) = http_request(addr, "GET", "/api/state").unwrap();
+        assert_eq!(code_st, 200);
+        assert!(st_json.contains(r#""pocket_nonce":0"#));
+
+        // Unauthenticated `POST` without `Origin`/`Sec-Fetch-Site` (`curl` attack) must be refused:
+        let (code_no_tok, _) = http_request(
+            addr,
+            "POST",
+            "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1",
+        )
+        .unwrap();
+        assert_eq!(code_no_tok, 403);
+
+        let (code_pay, pay_json) = http_request_with_token(
+            addr,
+            "POST",
+            "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1",
+            csrf,
+        )
+        .unwrap();
+        assert_eq!(code_pay, 200);
+        assert!(pay_json.contains(r#""accepted":true"#), "{pay_json}");
+        assert!(pay_json.contains(r#""bulletproof_bytes":672"#));
+        assert!(pay_json.contains(r#""fee_endurance":"0.000075 XCR""#));
+        assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
+        assert!(pay_json.contains(r#""zk_verified":true"#));
+
+        let (_, vq_json) =
+            http_request_with_token(addr, "POST", "/api/vault/queue?credits=200", csrf).unwrap();
+        assert!(vq_json.contains(r#""queued":true"#));
+        let (_, vc_json) =
+            http_request_with_token(addr, "POST", "/api/vault/cancel?id=1", csrf).unwrap();
+        assert!(vc_json.contains(r#""cancelled":true"#));
+
+        let (_, lv_json) = http_request(addr, "GET", "/api/light-verify").unwrap();
+        assert!(lv_json.contains(r#""verified":true"#));
+
+        let (code_fc, fc_json) =
+            http_request_with_token(addr, "POST", "/api/faucet", csrf).unwrap();
+        assert_eq!(code_fc, 200);
+        assert!(fc_json.contains(r#""faucet":true"#));
+
+        // Verify cross-origin browser CSRF POST without `X-XCR-Token` is rejected with 403 Forbidden:
+        let mut evil = TcpStream::connect(addr).unwrap();
+        evil.write_all(
+            format!(
+                "POST /api/pay?amount=10.00 HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut evil_resp = String::new();
+        evil.read_to_string(&mut evil_resp).unwrap();
+        assert!(evil_resp.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Another site can read the shop endpoints but not the wallet's.
+        let cross_site_get = |target: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(
+                format!(
+                    "GET {target} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        for target in ["/", "/api/state", "/api/backup", "/api/history"] {
+            let resp = cross_site_get(target);
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "{target}: {resp}"
+            );
+            assert!(!resp.contains("Access-Control-Allow-Origin"), "{target}");
+        }
+        let shop = cross_site_get("/api/invoice-uri?chips=100&invoice=WEB-1");
+        assert!(shop.starts_with("HTTP/1.1 200 OK"), "{shop}");
+        assert!(shop.contains("Access-Control-Allow-Origin: *"), "{shop}");
+
+        let _ = http_request_with_token(addr, "POST", "/api/shutdown", csrf).unwrap();
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
