@@ -322,69 +322,6 @@ pub fn serve_live_wallet_gateway_with_options(
             continue;
         }
 
-        // A metered stream (`crate::agent_stream`) is the one answer that is not written whole:
-        // its socket goes to a thread that passes the upstream on as vouchers pay for it, while
-        // this loop keeps serving (the vouchers arrive here, at `/api/402/stream/voucher`).
-        if path == "/api/402/stream" && (method == "GET" || method == "POST") {
-            let session = query_param(query, "session")
-                .map(percent_decode)
-                .unwrap_or_default();
-            let refuse = |stream: &mut std::net::TcpStream, status: &str, why: &str| {
-                let body = format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(why));
-                write_http_response(
-                    stream,
-                    status,
-                    "application/json",
-                    &extra_hdrs,
-                    body.as_bytes(),
-                );
-            };
-            let Some(hub) = gw.stream_hub() else {
-                refuse(
-                    &mut stream,
-                    "404 Not Found",
-                    "this gateway sells no streams",
-                );
-                continue;
-            };
-            if !crate::http::is_http_1_1(&req_text) {
-                refuse(
-                    &mut stream,
-                    "505 HTTP Version Not Supported",
-                    "a stream needs HTTP/1.1 (chunked transfer encoding)",
-                );
-                continue;
-            }
-            let res = match hub.begin_streaming(&session) {
-                Ok(res) => res,
-                Err(why) => {
-                    refuse(&mut stream, "409 Conflict", why);
-                    continue;
-                }
-            };
-            let method = method.to_owned();
-            let content_type = http_guard::header(&req_text, "content-type").map(str::to_owned);
-            let body = req_text
-                .split_once("\r\n\r\n")
-                .map_or("", |(_, b)| b)
-                .as_bytes()
-                .to_vec();
-            let headers = extra_hdrs.into_owned();
-            std::thread::spawn(move || {
-                crate::agent_stream::serve_stream(
-                    &hub,
-                    &session,
-                    &res,
-                    stream,
-                    &method,
-                    content_type.as_deref(),
-                    &body,
-                    &headers,
-                );
-            });
-            continue;
-        }
-
         let mut should_shutdown = false;
         let (status, content_type, body): (&str, &str, Cow<'_, str>) = match (method, path) {
             ("POST", "/rpc") => {
@@ -1144,8 +1081,57 @@ pub fn serve_live_wallet_gateway_with_options(
                     ),
                 }
             }
-            // Metered streams paid by channel vouchers (crate::agent_stream). The stream itself,
-            // `GET|POST /api/402/stream`, is answered above, from its own thread.
+            // Metered streams paid by channel vouchers (crate::agent_stream).
+            //
+            // The stream itself is the one answer that is not written whole: its socket goes to
+            // a thread that passes the upstream on as vouchers pay for it, while this loop keeps
+            // serving (the vouchers arrive here, at `/api/402/stream/voucher`).
+            ("GET", "/api/402/stream") | ("POST", "/api/402/stream") => {
+                let session = query_param(query, "session")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let refuse = |status: &'static str, why: &str| {
+                    (
+                        status,
+                        "application/json",
+                        Cow::Owned(format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(why))),
+                    )
+                };
+                match gw.stream_hub() {
+                    None => refuse("404 Not Found", "this gateway sells no streams"),
+                    Some(_) if !crate::http::is_http_1_1(&req_text) => refuse(
+                        "505 HTTP Version Not Supported",
+                        "a stream needs HTTP/1.1 (chunked transfer encoding)",
+                    ),
+                    Some(hub) => match hub.begin_streaming(&session) {
+                        Err(why) => refuse("409 Conflict", why),
+                        Ok(res) => {
+                            let method = method.to_owned();
+                            let content_type =
+                                http_guard::header(&req_text, "content-type").map(str::to_owned);
+                            let body = req_text
+                                .split_once("\r\n\r\n")
+                                .map_or("", |(_, b)| b)
+                                .as_bytes()
+                                .to_vec();
+                            let headers = extra_hdrs.into_owned();
+                            std::thread::spawn(move || {
+                                crate::agent_stream::serve_stream(
+                                    &hub,
+                                    &session,
+                                    &res,
+                                    stream,
+                                    &method,
+                                    content_type.as_deref(),
+                                    &body,
+                                    &headers,
+                                );
+                            });
+                            continue;
+                        }
+                    },
+                }
+            }
             ("GET", "/api/402/stream/challenge") => {
                 let resource = query_param(query, "resource")
                     .map(percent_decode)
