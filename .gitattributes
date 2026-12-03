@@ -1,0 +1,3 @@
+# The wallet page is embedded with include_str!, which (unlike a Rust string literal) does not
+# normalise line endings, so keep these files LF on every checkout to serve identical bytes.
+crates/xcr-gateway/web/* text eol=lf
