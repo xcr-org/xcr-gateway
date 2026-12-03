@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read-Only Public Global Testnet Explorer (`xcr-gateway --explorer`).
+//! Read-Only Public Network Explorer (`xcr-gateway --explorer` / `--snapshot`).
 //!
-//! Polls live distributed validators over UDP (`NodeRpcRequest::GetNetworkTelemetry` with
-//! `GetStatus` fallback) with a 2-second in-memory cache so public web traffic never amplifies
-//! validator load, serves `/api/explorer` JSON telemetry including **Active Mesh Computers**,
-//! and provides `/api/inspect?q=<xcr1_... | tx_id>` cryptographic `<256B` Merkle account proof
-//! and multi-continent transaction finality verification.
+//! Dynamically discovers and polls live relays over UDP (`GetPeers` + `GetNetworkTelemetry` /
+//! `GetStatus`) with a 2-second in-memory cache so public web traffic never amplifies relay load,
+//! publishes aggregate **network-only** ledger state (`epoch`, `circulating_supply`,
+//! `total_burned`, `finalized_tx_count`, `canonical_state_root`, `network_online`,
+//! `consensus_synced`) with **zero per-device or server listings**, and serves `/api/inspect`
+//! `<256B` Merkle inclusion proof verification.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::thread;
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_consensus::{
     GenesisStandbyStatus, MAINNET_GENESIS_ISO8601, NetworkProfile, VerifiableGenesisBeacon,
 };
-use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_net::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
 use xcr_sdk::{QrCode, format_pay_button_json};
 use xcr_types::Amount;
 use xcr_zk::{StateInclusionProof, StateLeaf};
@@ -26,63 +28,40 @@ use crate::jsonrpc::handle_jsonrpc_post;
 use crate::webhook::EMBED_CHECKOUT_JS;
 use crate::{json_escape, percent_decode, query_param, read_http_request, write_http_response};
 
-struct SeedProbe {
-    region: String,
+struct RelaySample {
     endpoint: SocketAddr,
     online: bool,
-    rtt_ms: u64,
-    validator_address: String,
     epoch: u64,
     circulating_supply: Amount,
     total_burned: Amount,
     finalized_tx_count: u64,
     state_root: String,
-    // `None` when the validator only answered the older `GetStatus`, which has no peer counts.
-    connected_peers: Option<u32>,
-    active_miners: Option<u32>,
-    peers_seen_24h: Option<u32>,
 }
 
-/// A count for JSON: the number, or `null` when unknown.
-fn json_count(n: Option<u32>) -> String {
-    n.map_or_else(|| String::from("null"), |v| v.to_string())
-}
-
-fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
-    let t0 = Instant::now();
+fn probe_single_relay(ep: SocketAddr) -> RelaySample {
     if let Ok(NodeRpcResponse::NetworkTelemetry {
         epoch,
         circulating_supply,
         total_burned,
         finalized_tx_count,
         state_root,
-        validator_address,
-        connected_peers,
-        active_miners,
-        peers_seen_24h,
+        ..
     }) = rpc_call(
         ep,
         &NodeRpcRequest::GetNetworkTelemetry,
         Duration::from_millis(900),
     ) {
-        return SeedProbe {
-            region: reg,
+        return RelaySample {
             endpoint: ep,
             online: true,
-            rtt_ms: t0.elapsed().as_millis() as u64,
-            validator_address: validator_address.to_string(),
             epoch: epoch.0,
             circulating_supply,
             total_burned,
             finalized_tx_count,
             state_root: state_root.to_string(),
-            connected_peers: Some(connected_peers),
-            active_miners: Some(active_miners),
-            peers_seen_24h: Some(peers_seen_24h),
         };
     }
 
-    let t1 = Instant::now();
     match rpc_call(ep, &NodeRpcRequest::GetStatus, Duration::from_millis(1_000)) {
         Ok(NodeRpcResponse::Status {
             epoch,
@@ -90,78 +69,109 @@ fn probe_single_seed(reg: String, ep: SocketAddr) -> SeedProbe {
             total_burned,
             finalized_tx_count,
             state_root,
-            validator_address,
-        }) => SeedProbe {
-            region: reg,
+            ..
+        }) => RelaySample {
             endpoint: ep,
             online: true,
-            rtt_ms: t1.elapsed().as_millis() as u64,
-            validator_address: validator_address.to_string(),
             epoch: epoch.0,
             circulating_supply,
             total_burned,
             finalized_tx_count,
             state_root: state_root.to_string(),
-            connected_peers: None,
-            active_miners: None,
-            peers_seen_24h: None,
         },
-        _ => SeedProbe {
-            region: reg,
+        _ => RelaySample {
             endpoint: ep,
             online: false,
-            rtt_ms: 0,
-            validator_address: String::from("-"),
             epoch: 0,
             circulating_supply: Amount::ZERO,
             total_burned: Amount::ZERO,
             finalized_tx_count: 0,
             state_root: String::from("offline"),
-            connected_peers: None,
-            active_miners: None,
-            peers_seen_24h: None,
         },
     }
 }
 
-fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) -> String {
-    build_explorer_json_opts(seeds, network, true)
+/// Probes initial introducer hints in parallel and dynamically expands to additional live mesh
+/// relays via `GetPeers`, so retiring any bootstrap IP never blinds network health checks.
+fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<RelaySample> {
+    let mut known: BTreeSet<SocketAddr> = seeds.iter().map(|(_, ep)| *ep).collect();
+    let mut samples: Vec<RelaySample> = Vec::with_capacity(known.len() + 8);
+
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(known.len());
+        for &ep in &known {
+            handles.push(s.spawn(move || probe_single_relay(ep)));
+        }
+        for h in handles {
+            if let Ok(p) = h.join() {
+                samples.push(p);
+            }
+        }
+    });
+
+    // Ask up to 3 reachable introducers for additional live relays in the mesh:
+    let online_introducers: Vec<SocketAddr> = samples
+        .iter()
+        .filter(|p| p.online)
+        .take(3)
+        .map(|p| p.endpoint)
+        .collect();
+    let mut discovered: Vec<SocketAddr> = Vec::new();
+    for intro in online_introducers {
+        if let Ok(NodeRpcResponse::Peers { peers }) = rpc_call(
+            intro,
+            &NodeRpcRequest::GetPeers { limit: 16 },
+            Duration::from_millis(500),
+        ) {
+            for peer in peers {
+                if is_public_ip(&peer.ip()) && known.insert(peer) {
+                    discovered.push(peer);
+                    if discovered.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+        if discovered.len() >= 12 {
+            break;
+        }
+    }
+
+    if !discovered.is_empty() {
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(discovered.len());
+            for ep in discovered {
+                handles.push(s.spawn(move || probe_single_relay(ep)));
+            }
+            for h in handles {
+                if let Ok(p) = h.join() {
+                    samples.push(p);
+                }
+            }
+        });
+    }
+
+    samples
 }
 
-/// The explorer JSON for publishing as a static file (`xcr-gateway --snapshot`): the same
-/// figures, without the validators' network addresses. The apps and nodes already know
-/// them, and a public page has no use for them.
+/// Builds the network-only explorer JSON snapshot (`xcr-gateway --snapshot`) for `TestnetBeta`.
 pub fn explorer_snapshot_json(seeds: &[(String, SocketAddr)]) -> String {
     explorer_snapshot_json_for_network(seeds, NetworkProfile::TestnetBeta)
 }
 
-/// Builds the static explorer JSON snapshot for `network` (`Mainnet` or `TestnetBeta`).
+/// Builds the network-only explorer JSON snapshot for `network` (`Mainnet` or `TestnetBeta`).
+///
+/// Publishes strictly aggregate network and ledger state — zero individual devices, server
+/// regions, IP addresses, or machine counts.
 pub fn explorer_snapshot_json_for_network(
     seeds: &[(String, SocketAddr)],
     network: NetworkProfile,
 ) -> String {
-    build_explorer_json_opts(seeds, network, false)
+    build_explorer_json(seeds, network)
 }
 
-fn build_explorer_json_opts(
-    seeds: &[(String, SocketAddr)],
-    network: NetworkProfile,
-    show_endpoints: bool,
-) -> String {
-    let mut probes: Vec<SeedProbe> = Vec::with_capacity(seeds.len());
-    thread::scope(|s| {
-        let mut handles = Vec::with_capacity(seeds.len());
-        for (region, addr) in seeds {
-            let reg = region.clone();
-            let ep = *addr;
-            handles.push(s.spawn(move || probe_single_seed(reg, ep)));
-        }
-        for h in handles {
-            if let Ok(p) = h.join() {
-                probes.push(p);
-            }
-        }
-    });
+fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) -> String {
+    let samples = sample_live_mesh(seeds);
 
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -175,29 +185,17 @@ fn build_explorer_json_opts(
             _ => 0,
         };
 
-    let online_probes: Vec<&SeedProbe> = probes.iter().filter(|p| p.online).collect();
-    let best = online_probes
+    let online_samples: Vec<&RelaySample> = samples.iter().filter(|p| p.online).collect();
+    let network_online = !online_samples.is_empty();
+    let best = online_samples
         .iter()
         .copied()
         .max_by_key(|p| (p.epoch, p.finalized_tx_count));
 
-    // Computers in the network: each validator plus the peers it reports. Validators see
-    // mostly the same peers, so the largest view is the best estimate without double counting.
-    let nodes_online_now = online_probes
-        .iter()
-        .filter_map(|p| p.connected_peers)
-        .max()
-        .map(|n| n + 1);
-    let nodes_seen_24h = online_probes
-        .iter()
-        .filter_map(|p| p.peers_seen_24h)
-        .max()
-        .map(|n| n + 1);
-
     let (highest_epoch, circulating_str, burned_str, tx_count, canonical_root, consensus_synced) =
         if let Some(top) = best {
-            let min_ep = online_probes.iter().map(|p| p.epoch).min().unwrap_or(0);
-            let synced = online_probes.len() >= 2 && (top.epoch.saturating_sub(min_ep) <= 1);
+            let min_ep = online_samples.iter().map(|p| p.epoch).min().unwrap_or(0);
+            let synced = top.epoch.saturating_sub(min_ep) <= 1;
             (
                 top.epoch,
                 top.circulating_supply.format_symbolic(),
@@ -212,55 +210,24 @@ fn build_explorer_json_opts(
                 Amount::ZERO.format_symbolic(),
                 Amount::ZERO.format_symbolic(),
                 0,
-                String::from("awaiting-seeds"),
+                String::from("offline"),
                 false,
             )
         };
 
-    let mut nodes_json = String::new();
-    for (idx, p) in probes.iter().enumerate() {
-        if idx > 0 {
-            nodes_json.push(',');
-        }
-        nodes_json.push_str(&format!(
-            r#"{{"region":"{}"{},"online":{},"rtt_ms":{},"validator":"{}","epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_txs":{},"connected_peers":{},"peers_seen_24h":{},"active_miners":{},"state_root":"{}"}}"#,
-            json_escape(&p.region),
-            if show_endpoints {
-                format!(r#","endpoint":"{}""#, p.endpoint)
-            } else {
-                String::new()
-            },
-            p.online,
-            p.rtt_ms,
-            json_escape(&p.validator_address),
-            p.epoch,
-            p.circulating_supply.format_symbolic(),
-            p.total_burned.format_symbolic(),
-            p.finalized_tx_count,
-            json_count(p.connected_peers),
-            json_count(p.peers_seen_24h),
-            json_count(p.active_miners),
-            json_escape(&p.state_root),
-        ));
-    }
-
     format!(
-        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"online_validators":{},"total_validators":{},"nodes_online_now":{},"nodes_seen_24h":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}","validators":[{}]}}"#,
+        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"canonical_state_root":"{}"}}"#,
         now_unix,
         network.chain_id(),
         MAINNET_GENESIS_ISO8601,
         countdown_secs,
-        online_probes.len(),
-        probes.len(),
-        json_count(nodes_online_now),
-        json_count(nodes_seen_24h),
+        network_online,
         consensus_synced,
         highest_epoch,
         circulating_str,
         burned_str,
         tx_count,
         json_escape(&canonical_root),
-        nodes_json
     )
 }
 
@@ -271,11 +238,10 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
             .to_owned();
     }
 
-    let mut replies: Vec<(String, NodeRpcResponse)> = Vec::new();
+    let mut replies: Vec<NodeRpcResponse> = Vec::new();
     thread::scope(|s| {
         let mut handles = Vec::new();
-        for (region, addr) in seeds {
-            let reg = region.clone();
+        for (_, addr) in seeds {
             let ep = *addr;
             let qs = q.to_owned();
             handles.push(s.spawn(move || {
@@ -285,26 +251,22 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
                     Duration::from_millis(1_100),
                 )
                 .ok()
-                .map(|r| (reg, r))
             }));
         }
         for h in handles {
-            if let Ok(Some(pair)) = h.join() {
-                replies.push(pair);
+            if let Ok(Some(resp)) = h.join() {
+                replies.push(resp);
             }
         }
     });
 
-    let mut confirming_regions = Vec::new();
     let mut best_hit: Option<NodeRpcResponse> = None;
-    for (reg, resp) in replies {
+    for resp in replies {
         if let NodeRpcResponse::InspectResult { kind, .. } = &resp
             && *kind != 0
         {
-            confirming_regions.push(reg);
-            if best_hit.is_none() {
-                best_hit = Some(resp);
-            }
+            best_hit = Some(resp);
+            break;
         }
     }
 
@@ -323,12 +285,6 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
             .to_owned();
     };
 
-    let regions_str = confirming_regions
-        .iter()
-        .map(|r| format!("\"{}\"", json_escape(r)))
-        .collect::<Vec<_>>()
-        .join(",");
-
     if kind == 1 {
         let merkle_verified =
             StateInclusionProof::from_bytes(&inclusion_proof_bytes).is_some_and(|branch| {
@@ -342,7 +298,7 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
                 )
             });
         format!(
-            r#"{{"found":true,"type":"account","target":"{}","balance":"{}","nonce":{},"epoch":{},"merkle_verified":{},"proof_bytes":{},"authenticated_root":"{}","confirmed_continents":{},"regions":[{}]}}"#,
+            r#"{{"found":true,"type":"account","target":"{}","balance":"{}","nonce":{},"epoch":{},"merkle_verified":{},"proof_bytes":{},"authenticated_root":"{}"}}"#,
             json_escape(&target_hex),
             balance.format_symbolic(),
             nonce,
@@ -350,29 +306,23 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
             merkle_verified,
             inclusion_proof_bytes.len(),
             authenticated_root,
-            confirming_regions.len(),
-            regions_str
         )
     } else {
         format!(
-            r#"{{"found":true,"type":"transaction","target":"{}","epoch":{},"state_root":"{}","confirmed_continents":{},"regions":[{}]}}"#,
+            r#"{{"found":true,"type":"transaction","target":"{}","epoch":{},"state_root":"{}"}}"#,
             json_escape(&target_hex),
             epoch.0,
             authenticated_root,
-            confirming_regions.len(),
-            regions_str
         )
     }
 }
 
-/// The public Testnet seed nodes monitored by `--explorer`, labelled by region. Both lists come
-/// from `xcr_consensus`, the only copy of the seed nodes.
+/// Optional initial Testnet introducer hints used to contact the mesh.
 pub fn default_explorer_seeds() -> impl Iterator<Item = (&'static str, &'static str)> {
     explorer_seeds_for_network(NetworkProfile::TestnetBeta)
 }
 
-/// Public seed nodes for `network` (`Mainnet` port `9500` or `TestnetBeta` port `9501`), labelled
-/// by region.
+/// Optional initial introducer hints for `network` (`Mainnet` port `9500` or `TestnetBeta` port `9501`).
 pub fn explorer_seeds_for_network(
     network: NetworkProfile,
 ) -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -567,28 +517,28 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Credits (∀ / XCR) — Live Global Public Testnet Explorer</title>
+<title>Credits (∀ / XCR) — Public Network Explorer</title>
 <style>
   :root {
-    --bg: #090d16;
-    --panel: #111827;
-    --border: #1f2937;
-    --text: #f3f4f6;
-    --muted: #9ca3af;
-    --accent: #38bdf8;
+    --bg: #071324;
+    --panel: #0d1d36;
+    --border: #1e385c;
+    --text: #eaf2fb;
+    --muted: #9eb4cf;
+    --accent: #4aa8de;
     --green: #34d399;
     --amber: #fbbf24;
     --red: #f87171;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    background: radial-gradient(circle at top, #111b33 0%, var(--bg) 55%);
+    background: radial-gradient(circle at top, #0d2342 0%, var(--bg) 60%);
     color: var(--text);
     font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     min-height: 100vh;
     padding: 28px 18px 56px;
   }
-  .wrap { max-width: 1160px; margin: 0 auto; }
+  .wrap { max-width: 1100px; margin: 0 auto; }
   header {
     display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
     gap: 14px; margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
@@ -603,41 +553,37 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
   .search-bar {
     display: flex; gap: 10px; margin-bottom: 20px;
-    background: rgba(17, 24, 39, 0.92); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+    background: rgba(13, 29, 54, 0.92); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
   }
   .search-bar input {
-    flex: 1; background: #070a12; border: 1px solid var(--border); color: var(--text);
+    flex: 1; background: #06101f; border: 1px solid var(--border); color: var(--text);
     padding: 10px 14px; border-radius: 8px; font-size: 0.9rem;
   }
   .search-bar button {
-    background: var(--green); color: #051b11; border: none; border-radius: 8px;
+    background: var(--accent); color: #06121f; border: none; border-radius: 8px;
     padding: 10px 18px; font-weight: 700; cursor: pointer;
   }
   .grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
     gap: 14px; margin-bottom: 22px;
   }
   .card {
-    background: rgba(17, 24, 39, 0.88); border: 1px solid var(--border);
+    background: rgba(13, 29, 54, 0.88); border: 1px solid var(--border);
     border-radius: 14px; padding: 18px;
   }
   .card .label { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em; }
   .card .value { font-size: 1.38rem; font-weight: 700; margin-top: 8px; font-variant-numeric: tabular-nums; }
   .card .sub { color: var(--muted); font-size: 0.78rem; margin-top: 6px; }
   .section {
-    background: rgba(17, 24, 39, 0.88); border: 1px solid var(--border);
+    background: rgba(13, 29, 54, 0.88); border: 1px solid var(--border);
     border-radius: 14px; padding: 20px; margin-bottom: 20px; overflow-x: auto;
   }
-  .section h2 { font-size: 1.05rem; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  th, td { text-align: left; padding: 11px 10px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.05em; }
-  tr:last-child td { border-bottom: none; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.82rem; word-break: break-all; }
+  .section h2 { font-size: 1.05rem; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; word-break: break-all; }
   .ok { color: var(--green); font-weight: 600; }
   .bad { color: var(--red); font-weight: 600; }
   pre {
-    background: #070a12; border: 1px solid var(--border); border-radius: 10px;
+    background: #06101f; border: 1px solid var(--border); border-radius: 10px;
     padding: 14px; color: var(--accent); overflow-x: auto; margin-top: 10px;
   }
 </style>
@@ -646,73 +592,53 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 <div class="wrap">
   <header>
     <div class="brand">
-      <h1>∀ Credits (XCR) — Global Public Testnet Explorer</h1>
-      <p>1-RTT 672B Bulletproof Fast Path · Pool-Free PoNC Mining · Zero Premine (∀ 0.000000 XCR at Block 0)</p>
+      <h1>∀ Credits (XCR) — Public Network Explorer</h1>
+      <p>Sub-Second Finality · Private by Default · Zero Premine (∀ 0.000000 XCR at Epoch 0)</p>
     </div>
-    <div id="health-pill" class="pill"><span class="dot"></span><span id="health-text">Connecting to Seed Mesh…</span></div>
+    <div id="health-pill" class="pill"><span class="dot"></span><span id="health-text">Checking network…</span></div>
   </header>
 
   <div class="search-bar">
-    <input id="qInput" class="mono" placeholder="Verify any Pocket (`xcr1_...`) or 1-RTT Transaction ID (`<256B` Merkle Inclusion Proof)..." onkeydown="if(event.key==='Enter')runInspect()" />
+    <input id="qInput" class="mono" placeholder="Verify any Pocket (`xcr1_...`) or Transaction ID (`<256B` Merkle Inclusion Proof)..." onkeydown="if(event.key==='Enter')runInspect()" />
     <button onclick="runInspect()">Verify Proof</button>
   </div>
   <div id="inspectBox" class="section" style="display:none"></div>
 
   <div class="grid">
     <div class="card">
-      <div class="label">Active Mesh Computers</div>
-      <div class="value" id="m-nodes" style="color:var(--green)">—</div>
-      <div class="sub">Seeds + home PoNC laptops (IP-private)</div>
-    </div>
-    <div class="card">
-      <div class="label">Current PoNC Epoch</div>
+      <div class="label">Current Epoch</div>
       <div class="value" id="m-epoch">—</div>
-      <div class="sub">60-second Share-DAG settlement cadence</div>
+      <div class="sub">60-second settlement cadence</div>
     </div>
     <div class="card">
       <div class="label">Circulating Supply</div>
       <div class="value" id="m-supply">—</div>
-      <div class="sub">100% earned from Genesis Epoch 0</div>
+      <div class="sub">100% earned from Epoch 0</div>
     </div>
     <div class="card">
       <div class="label">Total Fees Burned (15%)</div>
       <div class="value" id="m-burned">—</div>
-      <div class="sub">70% Miners · 15% Endurance · 15% Burned</div>
+      <div class="sub">70% Relays · 15% Endurance · 15% Burned</div>
     </div>
     <div class="card">
-      <div class="label">1-RTT Finalized Txs</div>
+      <div class="label">Finalized Transactions</div>
       <div class="value" id="m-txs">—</div>
-      <div class="sub">672B Bulletproofs + 65B Schnorr</div>
+      <div class="sub">Private amounts &amp; one-time addresses</div>
     </div>
   </div>
 
   <div class="section">
     <h2>
-      <span>Global Encrypted UDP/QUIC Seed Validators</span>
+      <span>Canonical 256-Bit Ledger State Root</span>
       <span class="mono" style="color:var(--muted);font-size:0.78rem" id="m-genesis">Mainnet Gate: 2027-01-01T00:00:00Z</span>
     </h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Continent / Seed</th>
-          <th>Status</th>
-          <th>Validator ID</th>
-          <th>Epoch</th>
-          <th>Mesh Peers</th>
-          <th>Finalized Txs</th>
-          <th>UDP RTT</th>
-          <th>256-Bit WAL State Root</th>
-        </tr>
-      </thead>
-      <tbody id="v-rows"></tbody>
-    </table>
+    <p class="mono" id="m-root" style="color:var(--accent)">—</p>
   </div>
 
   <div class="section">
-    <h2>Join the Public Testnet From Any Laptop (Zero Dependencies)</h2>
-    <p style="color:var(--muted);font-size:0.88rem">Clone and run a sovereign validator + solo PoNC miner in one command:</p>
-    <pre class="mono">git clone https://github.com/xcr-org/xcr-core.git && cd xcr-core
-cargo run --release -p xcr-node -- peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
+    <h2>Run a Relay</h2>
+    <p style="color:var(--muted);font-size:0.88rem">Join the practice network as a sovereign relay in one command:</p>
+    <pre class="mono">xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-relay</pre>
   </div>
 </div>
 
@@ -731,21 +657,19 @@ async function runInspect() {
   if (!q) return;
   const box = document.getElementById('inspectBox');
   box.style.display = 'block';
-  box.innerHTML = '<span style="color:var(--muted)">Querying 3-continent validator quorum &amp; verifying Merkle proof…</span>';
+  box.innerHTML = '<span style="color:var(--muted)">Verifying cryptographic Merkle proof against the ledger…</span>';
   const r = await fetch(`/api/inspect?q=${encodeURIComponent(q)}`).then(x => x.json());
   if (!r.found) {
     box.innerHTML = `<span class="bad">Not Found:</span> <span style="color:var(--muted)">${escapeHtml(r.error)}</span>`;
   } else if (r.type === 'account') {
-    const regions = Array.isArray(r.regions) ? r.regions.map(escapeHtml).join(' · ') : '';
     box.innerHTML = `
-      <div class="ok" style="margin-bottom:6px">✓ Account Verified Across ${escapeHtml(r.confirmed_continents)} Continents (${regions})</div>
+      <div class="ok" style="margin-bottom:6px">✓ Account Verified in Ledger State Root</div>
       <div>Pocket Address: <strong class="mono">${escapeHtml(r.target)}</strong> · Balance: <strong>${escapeHtml(r.balance)}</strong> · Nonce: <strong>${escapeHtml(r.nonce)}</strong></div>
       <div class="mono" style="color:var(--muted);margin-top:4px">Merkle Inclusion Verified: ${escapeHtml(r.merkle_verified)} (${escapeHtml(r.proof_bytes)} bytes · Root ${escapeHtml(r.authenticated_root)})</div>
     `;
   } else {
-    const regions = Array.isArray(r.regions) ? r.regions.map(escapeHtml).join(' · ') : '';
     box.innerHTML = `
-      <div class="ok" style="margin-bottom:6px">✓ 1-RTT Finalized Transaction Confirmed Across ${escapeHtml(r.confirmed_continents)} Continents (${regions})</div>
+      <div class="ok" style="margin-bottom:6px">✓ Finalized Transaction Confirmed</div>
       <div class="mono">Tx ID: <strong>${escapeHtml(r.target)}</strong></div>
       <div class="mono" style="color:var(--muted);margin-top:4px">Epoch ${escapeHtml(r.epoch)} · State Root: ${escapeHtml(r.state_root)}</div>
     `;
@@ -755,40 +679,25 @@ async function refresh() {
   try {
     const r = await fetch('/api/explorer', { cache: 'no-store' });
     const d = await r.json();
-    document.getElementById('m-nodes').textContent = `${d.nodes_online_now ?? ''} Online`;
-    document.getElementById('m-epoch').textContent = d.epoch;
-    document.getElementById('m-supply').textContent = d.circulating_supply;
-    document.getElementById('m-burned').textContent = d.total_burned;
-    document.getElementById('m-txs').textContent = d.finalized_tx_count.toLocaleString();
+    document.getElementById('m-epoch').textContent = d.network_online ? d.epoch : '—';
+    document.getElementById('m-supply').textContent = d.network_online ? d.circulating_supply : '—';
+    document.getElementById('m-burned').textContent = d.network_online ? d.total_burned : '—';
+    document.getElementById('m-txs').textContent = d.network_online ? Number(d.finalized_tx_count || 0).toLocaleString() : '—';
+    document.getElementById('m-root').textContent = d.canonical_state_root || '—';
     document.getElementById('m-genesis').textContent = fmtCountdown(d.seconds_to_mainnet_genesis);
 
     const pill = document.getElementById('health-pill');
     const htxt = document.getElementById('health-text');
-    if (d.consensus_synced) {
+    if (d.network_online && d.consensus_synced) {
       pill.style.color = 'var(--green)';
-      htxt.textContent = `BFT Quorum Healthy (${d.online_validators}/${d.total_validators} Seeds · ${d.nodes_online_now ?? '?'} online now)`;
-    } else {
+      htxt.textContent = 'Network Healthy · Confirming Payments';
+    } else if (d.network_online) {
       pill.style.color = 'var(--amber)';
-      htxt.textContent = `Syncing (${d.online_validators}/${d.total_validators} Seeds Online)`;
+      htxt.textContent = 'Network Online · Syncing Epoch';
+    } else {
+      pill.style.color = 'var(--red)';
+      htxt.textContent = 'Network Offline';
     }
-
-    const tbody = document.getElementById('v-rows');
-    tbody.innerHTML = d.validators.map(v => {
-      const rootStr = String(v.state_root ?? '');
-      const shortRoot = `${rootStr.slice(0, 18)}…${rootStr.slice(-10)}`;
-      return `
-      <tr>
-        <td><strong>${escapeHtml(v.region)}</strong><div class="mono" style="color:var(--muted)">${escapeHtml(v.endpoint ?? '')}</div></td>
-        <td class="${v.online ? 'ok' : 'bad'}">${v.online ? 'ONLINE' : 'OFFLINE'}</td>
-        <td class="mono">${escapeHtml(v.validator)}</td>
-        <td class="mono">${escapeHtml(v.epoch)}</td>
-        <td class="mono">${v.online && v.connected_peers !== null ? escapeHtml(v.connected_peers) + ' online, ' + escapeHtml(v.peers_seen_24h) + ' today' : '—'}</td>
-        <td class="mono">${Number(v.finalized_txs || 0).toLocaleString()}</td>
-        <td class="mono">${v.online ? escapeHtml(v.rtt_ms) + ' ms' : '—'}</td>
-        <td class="mono" title="${escapeHtml(rootStr)}">${escapeHtml(shortRoot)}</td>
-      </tr>
-    `;
-    }).join('');
   } catch (_) {}
 }
 refresh();
@@ -804,7 +713,7 @@ mod tests {
     use crate::http_request;
 
     #[test]
-    fn explorer_serves_dashboard_html_and_cached_json_cleanly() {
+    fn explorer_serves_network_only_dashboard_and_omits_device_lists() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seeds = vec![(
@@ -817,18 +726,18 @@ mod tests {
 
         let (code_html, html) = http_request(addr, "GET", "/").unwrap();
         assert_eq!(code_html, 200);
-        assert!(html.contains("Global Public Testnet Explorer"));
+        assert!(html.contains("Public Network Explorer"));
         assert!(html.contains("function escapeHtml("));
         assert!(!html.contains("${r.error}"));
-        assert!(!html.contains("${v.region}"));
+        assert!(!html.contains("Active Mesh Computers"));
 
         let (code_api, json) = http_request(addr, "GET", "/api/explorer").unwrap();
         assert_eq!(code_api, 200);
         assert!(json.contains(r#""network":"xcr-testnet-beta-2027""#));
         assert!(json.contains(r#""mainnet_genesis_utc":"2027-01-01T00:00:00Z""#));
-        assert!(json.contains(r#""nodes_online_now":"#));
-        assert!(json.contains(r#""nodes_seen_24h":"#));
-        assert!(json.contains(r#""validators":["#));
+        assert!(json.contains(r#""network_online":false"#));
+        assert!(!json.contains(r#""validators""#));
+        assert!(!json.contains(r#""nodes_online_now""#));
     }
 
     #[test]
@@ -843,5 +752,6 @@ mod tests {
             NetworkProfile::Mainnet,
         );
         assert!(snap.contains(r#""network":"xcr-mainnet-2027""#), "{snap}");
+        assert!(!snap.contains(r#""validators""#), "{snap}");
     }
 }
