@@ -83,6 +83,7 @@ impl LiveWalletGateway {
                     ),
                     stream_resources: Vec::new(),
                     stream_hub: None,
+                    micropass: super::micropass::MicropassSession::new(),
                 }),
                 Err(e) => Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -216,6 +217,7 @@ impl LiveWalletGateway {
             agent_pocket,
             stream_resources: Vec::new(),
             stream_hub: None,
+            micropass: super::micropass::MicropassSession::new(),
         })
     }
 
@@ -293,6 +295,8 @@ impl LiveWalletGateway {
                             reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
                             reloaded.stream_resources = std::mem::take(&mut self.stream_resources);
                             reloaded.stream_hub = self.stream_hub.take();
+                            // The micropass window may be open across an unlock: keep its token.
+                            std::mem::swap(&mut reloaded.micropass, &mut self.micropass);
                             *self = reloaded;
                             (
                                 "200 OK",

@@ -39,6 +39,7 @@ use crate::{
 
 mod checkout;
 mod instruments;
+mod micropass;
 mod pay;
 mod recovery;
 mod request;
@@ -82,6 +83,8 @@ struct LiveWalletGateway {
     /// The streams this gateway sells (`--stream`), and their sessions once the wallet is open.
     stream_resources: Vec<crate::agent_stream::StreamResource>,
     stream_hub: Option<std::sync::Arc<crate::agent_stream::StreamHub>>,
+    /// The web micropass (`crate::micropass`): its window's token and requests awaiting an answer.
+    micropass: micropass::MicropassSession,
 }
 
 /// What a live gateway can be started with beyond its wallet, node and network.
@@ -261,6 +264,20 @@ pub fn serve_live_wallet_gateway_with_options(
             );
             continue;
         }
+        if kind == Endpoint::Popup
+            && let Some(why) =
+                http_guard::refuse_popup_request_from(&req_text, Some(peer_addr.ip()))
+        {
+            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                http_guard::response_headers(Endpoint::Wallet),
+                body.as_bytes(),
+            );
+            continue;
+        }
         // Relaying signed payments spends nothing of this gateway's, so anyone may post: the
         // relay routes are public endpoints (`http_guard::endpoint`), passed by the check above.
         if path.starts_with("/api/relay") {
@@ -282,9 +299,16 @@ pub fn serve_live_wallet_gateway_with_options(
         // `Endpoint::Shop` `POST` routes (`/api/cover-fee`, `/api/receipt`) are customer-facing.
         // Every mutating `Endpoint::Wallet` `POST` route MUST carry the server's `X-XCR-CSRF` /
         // `X-XCR-Token` header regardless of whether `Origin` / `Sec-Fetch-Site` are omitted!
+        //
+        // The micropass window (`crate::micropass`) has a token of its own, good for its two
+        // requests and nothing else: it is the one wallet page other sites can open.
+        let from_micropass_window =
+            matches!(path, "/api/micropass/request" | "/api/micropass/confirm")
+                && check_csrf_request_allowed(&req_text, &gw.micropass.token);
         if method == "POST"
             && kind == Endpoint::Wallet
             && path != "/rpc"
+            && !from_micropass_window
             && !check_csrf_request_allowed(&req_text, &gw.csrf_token)
         {
             let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
@@ -384,6 +408,55 @@ pub fn serve_live_wallet_gateway_with_options(
                 "application/javascript; charset=utf-8",
                 Cow::Borrowed(EMBED_CHECKOUT_JS),
             ),
+            ("GET", "/embed/xcr-micropass.js") => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                Cow::Borrowed(crate::micropass::EMBED_MICROPASS_JS),
+            ),
+            // Web micropass (crate::micropass): the window a site's button opens in the
+            // visitor's own wallet, the request it passes on, and the visitor's budgets.
+            ("GET", "/micropass") => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                Cow::Owned(gw.micropass.page.clone()),
+            ),
+            ("POST", "/api/micropass/request") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_micropass_request(raw_body)),
+                )
+            }
+            ("POST", "/api/micropass/confirm") => {
+                let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_micropass_confirm(raw_body)),
+                )
+            }
+            ("GET", "/api/micropass/sites") => (
+                "200 OK",
+                "application/json",
+                Cow::Owned(gw.micropass_sites_json()),
+            ),
+            ("POST", "/api/micropass/site") => {
+                let param = |k: &str| {
+                    query_param(query, k)
+                        .map(percent_decode)
+                        .unwrap_or_default()
+                };
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(gw.handle_micropass_site(
+                        &param("origin"),
+                        &param("monthly"),
+                        &param("ceiling"),
+                    )),
+                )
+            }
             ("GET", "/api/checkout-status") => {
                 let inv = query_param(query, "inv")
                     .map(percent_decode)

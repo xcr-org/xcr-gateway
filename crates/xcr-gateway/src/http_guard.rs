@@ -29,11 +29,16 @@ pub(crate) enum Endpoint {
     Shop { cors: bool },
     /// For the wallet's owner only.
     Wallet,
+    /// The wallet's micropass window (`GET /micropass`, `crate::micropass`): a wallet page that
+    /// other sites may *open* (a top-level navigation, in a window of its own) but never read,
+    /// fetch or frame. What it asks of the wallet goes through wallet endpoints.
+    Popup,
 }
 
 /// The `GET` endpoints a shop's customers (or `HTTP 402` API callers) call from other sites.
-const SHOP_GETS: [&str; 10] = [
+const SHOP_GETS: [&str; 11] = [
     "/embed/xcr-checkout.js",
+    "/embed/xcr-micropass.js",
     "/api/invoice-uri",
     "/api/qr.svg",
     "/api/checkout-status",
@@ -62,6 +67,7 @@ const STREAM_POSTS: [&str; 4] = [
 pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
     match method {
         "GET" if SHOP_GETS.contains(&path) => Endpoint::Shop { cors: true },
+        "GET" if path == "/micropass" => Endpoint::Popup,
         // A customer's wallet app or cross-origin checkout posts its encrypted receipt here.
         "POST" if path == "/api/receipt" => Endpoint::Shop { cors: true },
         // A customer's wallet app (not a browser) posts its signed payment here.
@@ -87,6 +93,11 @@ pub(crate) fn response_headers(endpoint: Endpoint) -> &'static str {
         }
         Endpoint::Shop { cors: false } | Endpoint::Wallet => {
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        }
+        // No page may frame the micropass window (a framed Pay button can be clicked through),
+        // it loads nothing from anywhere, talks only to this gateway, and sends no referrer.
+        Endpoint::Popup => {
+            "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n"
         }
     }
 }
@@ -193,6 +204,42 @@ pub(crate) fn refuse_wallet_request_from(
     None
 }
 
+/// Whether a request for the micropass window ([`Endpoint::Popup`]) must be refused.
+///
+/// Like every wallet page it is served only to this computer, at a loopback `Host` (so a
+/// rebound DNS name gets nothing). Unlike the others it may be *opened* from another site: a
+/// browser marks that as a cross-site navigation to a document. Every other cross-site request
+/// for it (`fetch`, a frame, an image, a script) is refused, though none could read the answer
+/// anyway: it carries no CORS header.
+pub(crate) fn refuse_popup_request_from(
+    raw_http: &str,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Option<&'static str> {
+    if let Some(ip) = peer_ip
+        && !ip.to_canonical().is_loopback()
+    {
+        return Some("The wallet answers only on this machine (127.0.0.1 / ::1).");
+    }
+    if !host_is_local(raw_http) {
+        return Some(
+            "The wallet answers only at loopback or localhost, for example http://127.0.0.1:8080.",
+        );
+    }
+    if !cross_site(raw_http) {
+        return None;
+    }
+    let is = |name: &str, want: &str| {
+        header(raw_http, name).is_some_and(|v| v.eq_ignore_ascii_case(want))
+    };
+    if header(raw_http, "origin").is_none()
+        && is("sec-fetch-mode", "navigate")
+        && is("sec-fetch-dest", "document")
+    {
+        return None;
+    }
+    Some("Other websites can open the wallet's micropass window, but not load it any other way.")
+}
+
 /// True if the request carries this session's `X-XCR-CSRF` (or `X-XCR-Token`) header matching
 /// `expected` in constant time.
 pub(crate) fn has_session_token(raw_http: &str, expected: &str) -> bool {
@@ -256,6 +303,19 @@ mod tests {
         ] {
             assert_eq!(endpoint("GET", p), Endpoint::Wallet, "{p}");
         }
+        assert_eq!(endpoint("GET", "/micropass"), Endpoint::Popup);
+        assert_eq!(endpoint("POST", "/micropass"), Endpoint::Wallet);
+        for p in [
+            "/api/micropass/request",
+            "/api/micropass/confirm",
+            "/api/micropass/site",
+            "/api/micropass/sites",
+        ] {
+            assert_eq!(endpoint("GET", p), Endpoint::Wallet, "{p}");
+            assert_eq!(endpoint("POST", p), Endpoint::Wallet, "{p}");
+        }
+        assert!(!response_headers(Endpoint::Popup).contains("Access-Control"));
+        assert!(response_headers(Endpoint::Popup).contains("frame-ancestors 'none'"));
         assert_eq!(endpoint("OPTIONS", "/rpc"), Endpoint::Wallet);
         assert!(!response_headers(Endpoint::Wallet).contains("Access-Control"));
         assert!(!response_headers(Endpoint::Shop { cors: false }).contains("Access-Control"));
@@ -293,6 +353,61 @@ mod tests {
         assert!(cross_site(&req(&format!(
             "{h}Origin: http://127.0.0.1:8080.evil.example\r\n"
         ))));
+    }
+
+    #[test]
+    fn the_micropass_window_can_be_opened_from_another_site_but_not_fetched_or_framed() {
+        let popup = |headers: &str| {
+            refuse_popup_request_from(
+                &format!("GET /micropass HTTP/1.1\r\n{headers}\r\n"),
+                Some("127.0.0.1".parse().unwrap()),
+            )
+        };
+        let h = "Host: 127.0.0.1:8080\r\n";
+        // Typed, opened by the wallet page, opened by a program, or opened by another site.
+        assert!(popup(h).is_none());
+        assert!(popup(&format!("{h}Sec-Fetch-Site: none\r\n")).is_none());
+        assert!(popup(&format!("{h}Sec-Fetch-Site: same-origin\r\n")).is_none());
+        assert!(
+            popup(&format!(
+                "{h}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n"
+            ))
+            .is_none()
+        );
+        // Fetched, framed, loaded as a script or image, or posted to by a form.
+        for (mode, dest) in [
+            ("cors", "empty"),
+            ("no-cors", "empty"),
+            ("navigate", "iframe"),
+            ("navigate", "frame"),
+            ("navigate", "embed"),
+            ("no-cors", "script"),
+            ("no-cors", "image"),
+        ] {
+            assert!(
+                popup(&format!(
+                    "{h}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: {mode}\r\nSec-Fetch-Dest: {dest}\r\n"
+                ))
+                .is_some(),
+                "{mode} {dest}"
+            );
+        }
+        assert!(popup(&format!("{h}Origin: https://evil.example\r\n")).is_some());
+        assert!(
+            popup(&format!(
+                "{h}Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n"
+            ))
+            .is_some()
+        );
+        // A rebound name, and another machine.
+        assert!(popup("Host: evil.example:8080\r\n").is_some());
+        assert!(
+            refuse_popup_request_from(
+                &format!("GET /micropass HTTP/1.1\r\n{h}\r\n"),
+                Some("192.168.1.9".parse().unwrap()),
+            )
+            .is_some()
+        );
     }
 
     #[test]

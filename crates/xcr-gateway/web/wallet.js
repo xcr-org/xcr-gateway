@@ -498,6 +498,37 @@
       document.getElementById('poolsBox').value = JSON.stringify(r);
     }
 
+    async function loadMicropassSites() {
+      const r = await fetch('/api/micropass/sites').then(x => x.json()).catch(() => ({ sites: [] }));
+      const box = document.getElementById('mpSites');
+      box.textContent = '';
+      if (r.locked) { box.textContent = 'Unlock the wallet to see site budgets.'; return; }
+      if (!(r.sites || []).length) { box.textContent = 'No site has a budget.'; return; }
+      r.sites.forEach(s => {
+        const div = document.createElement('div');
+        div.className = 'receipt';
+        const name = document.createElement('div');
+        name.className = 'mono';
+        name.textContent = s.origin;
+        const line = document.createElement('div');
+        line.textContent = `${s.ceiling} at once · ${s.monthly} a month · ${s.spent_this_month} spent, ${s.left_this_month} left this month`;
+        div.appendChild(name);
+        div.appendChild(line);
+        div.onclick = () => { document.getElementById('mpOrigin').value = s.origin; };
+        box.appendChild(div);
+      });
+    }
+    async function saveMicropassSite() {
+      const q = new URLSearchParams({
+        origin: document.getElementById('mpOrigin').value.trim(),
+        monthly: document.getElementById('mpMonthly').value.trim(),
+        ceiling: document.getElementById('mpCeiling').value.trim()
+      });
+      const r = await apiPost('/api/micropass/site?' + q.toString());
+      showToast(r.ok ? '✓ Site budget saved' : (r.error || 'Could not save the budget'));
+      if (r.ok) await loadMicropassSites();
+    }
+
     // Background Zero-Click Stealth Auto-Sweep every 4 seconds:
     setInterval(async () => {
       if (posWatchTimer) return;

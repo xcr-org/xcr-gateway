@@ -316,6 +316,20 @@
         <div class="mono" id="resStatus" style="color:var(--green);"></div>
         <textarea id="resEntries" rows="3" class="mono" readonly placeholder="customer,entry (send each line only to that customer)"></textarea>
       </div>
+
+      <!-- 20. Web micropass: per-site budgets -->
+      <div class="card">
+        <h2>20. Web micropass · Site budgets</h2>
+        <span style="color:var(--muted);font-size:12px;">A site with a micropass button can ask this wallet for a small payment. It is paid without asking only if you gave that site a budget here, the amount is no more than its “at once” limit, and the month's budget isn't used up. Anything else you are asked about, in the wallet's own window. Sites are told nothing about your wallet.</span>
+        <input type="text" id="mpOrigin" placeholder="https://news.example" class="mono" />
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="mpMonthly" placeholder="XCR a month (0 removes)" style="flex:1" />
+          <input type="text" id="mpCeiling" placeholder="XCR at once" style="flex:1" />
+          <button style="flex:1" onclick="saveMicropassSite()">Save budget</button>
+        </div>
+        <button class="sec" onclick="loadMicropassSites()">Show site budgets</button>
+        <div id="mpSites" style="display:grid;gap:6px;max-height:240px;overflow-y:auto;"></div>
+      </div>
     </div>
   </div>
 
