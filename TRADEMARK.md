@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Credits (`XCR` / `∀`) Trademark & Brand Policy
 
 Copyright (c) 2026 Sam Keightley and Credits (`XCR`) Contributors.

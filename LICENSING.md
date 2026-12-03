@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Licensing
 
 Everything in this repository is free and open-source software, licensed under the

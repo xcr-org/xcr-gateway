@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+
 # Credits Gateway & Atomic Swaps (`xcr-gateway`)
 
 Zero-dependency HTTP/JSON-RPC 2.0 Merchant POS server, live browser wallet, practice-network explorer snapshotter, and EVM atomic swap contract (`swaps/CreditAtomicSwap.sol`) for **Credits (`XCR`)**.
