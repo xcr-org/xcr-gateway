@@ -2,8 +2,8 @@
 
 //! Read-Only Public Network Explorer (`xcr-gateway --explorer` / `--snapshot`).
 //!
-//! Dynamically discovers and polls live relays over UDP (`GetPeers` + `GetNetworkTelemetry` /
-//! `GetStatus`) with a 2-second in-memory cache so public web traffic never amplifies relay load,
+//! Dynamically discovers and polls live nodes over UDP (`GetPeers` + `GetNetworkTelemetry` /
+//! `GetStatus`) with a 2-second in-memory cache so public web traffic never amplifies node load,
 //! publishes aggregate **network-only** ledger state (`epoch`, `circulating_supply`,
 //! `total_burned`, `finalized_tx_count`, `canonical_state_root`, `network_online`,
 //! `consensus_synced`) with **zero per-device or server listings**, and serves `/api/inspect`
@@ -28,7 +28,7 @@ use crate::jsonrpc::handle_jsonrpc_post;
 use crate::webhook::EMBED_CHECKOUT_JS;
 use crate::{json_escape, percent_decode, query_param, read_http_request, write_http_response};
 
-struct RelaySample {
+struct NodeSample {
     endpoint: SocketAddr,
     online: bool,
     epoch: u64,
@@ -38,7 +38,7 @@ struct RelaySample {
     state_root: String,
 }
 
-fn probe_single_relay(ep: SocketAddr) -> RelaySample {
+fn probe_single_node(ep: SocketAddr) -> NodeSample {
     if let Ok(NodeRpcResponse::NetworkTelemetry {
         epoch,
         circulating_supply,
@@ -51,7 +51,7 @@ fn probe_single_relay(ep: SocketAddr) -> RelaySample {
         &NodeRpcRequest::GetNetworkTelemetry,
         Duration::from_millis(900),
     ) {
-        return RelaySample {
+        return NodeSample {
             endpoint: ep,
             online: true,
             epoch: epoch.0,
@@ -70,7 +70,7 @@ fn probe_single_relay(ep: SocketAddr) -> RelaySample {
             finalized_tx_count,
             state_root,
             ..
-        }) => RelaySample {
+        }) => NodeSample {
             endpoint: ep,
             online: true,
             epoch: epoch.0,
@@ -79,7 +79,7 @@ fn probe_single_relay(ep: SocketAddr) -> RelaySample {
             finalized_tx_count,
             state_root: state_root.to_string(),
         },
-        _ => RelaySample {
+        _ => NodeSample {
             endpoint: ep,
             online: false,
             epoch: 0,
@@ -92,15 +92,15 @@ fn probe_single_relay(ep: SocketAddr) -> RelaySample {
 }
 
 /// Probes initial introducer hints in parallel and dynamically expands to additional live mesh
-/// relays via `GetPeers`, so retiring any bootstrap IP never blinds network health checks.
-fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<RelaySample> {
+/// nodes via `GetPeers`, so retiring any bootstrap IP never blinds network health checks.
+fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<NodeSample> {
     let mut known: BTreeSet<SocketAddr> = seeds.iter().map(|(_, ep)| *ep).collect();
-    let mut samples: Vec<RelaySample> = Vec::with_capacity(known.len() + 8);
+    let mut samples: Vec<NodeSample> = Vec::with_capacity(known.len() + 8);
 
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(known.len());
         for &ep in &known {
-            handles.push(s.spawn(move || probe_single_relay(ep)));
+            handles.push(s.spawn(move || probe_single_node(ep)));
         }
         for h in handles {
             if let Ok(p) = h.join() {
@@ -109,7 +109,7 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<RelaySample> {
         }
     });
 
-    // Ask up to 3 reachable introducers for additional live relays in the mesh:
+    // Ask up to 3 reachable introducers for additional live nodes in the mesh:
     let online_introducers: Vec<SocketAddr> = samples
         .iter()
         .filter(|p| p.online)
@@ -141,7 +141,7 @@ fn sample_live_mesh(seeds: &[(String, SocketAddr)]) -> Vec<RelaySample> {
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(discovered.len());
             for ep in discovered {
-                handles.push(s.spawn(move || probe_single_relay(ep)));
+                handles.push(s.spawn(move || probe_single_node(ep)));
             }
             for h in handles {
                 if let Ok(p) = h.join() {
@@ -185,7 +185,7 @@ fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) 
             _ => 0,
         };
 
-    let online_samples: Vec<&RelaySample> = samples.iter().filter(|p| p.online).collect();
+    let online_samples: Vec<&NodeSample> = samples.iter().filter(|p| p.online).collect();
     let network_online = !online_samples.is_empty();
     let best = online_samples
         .iter()
@@ -618,7 +618,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
     <div class="card">
       <div class="label">Total Fees Burned (15%)</div>
       <div class="value" id="m-burned">—</div>
-      <div class="sub">70% Relays · 15% Endurance · 15% Burned</div>
+      <div class="sub">70% Nodes · 15% Endurance · 15% Burned</div>
     </div>
     <div class="card">
       <div class="label">Finalized Transactions</div>
@@ -636,9 +636,9 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   </div>
 
   <div class="section">
-    <h2>Run a Relay</h2>
-    <p style="color:var(--muted);font-size:0.88rem">Join the practice network as a sovereign relay in one command:</p>
-    <pre class="mono">xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-relay</pre>
+    <h2>Run a Node</h2>
+    <p style="color:var(--muted);font-size:0.88rem">Join the practice network as a sovereign node in one command:</p>
+    <pre class="mono">xcr-node peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
   </div>
 </div>
 
