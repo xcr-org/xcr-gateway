@@ -27,24 +27,11 @@ impl LiveWalletGateway {
             .issued_invoices
             .get(inv)
             .copied()
-            .map(|issued| {
-                // Stealth UTXO sweeps deduct the merchant's small on-chain claim fee (`10` bits)
-                // from `claimed_amount`; allow up to `1,000` bits (`0.001 XCR`) of sweep fee while
-                // still strictly rejecting dust/underpayment spoofing.
-                issued
-                    .saturating_sub(xcr_types::MIN_BASE_FEE_BITS.saturating_mul(100))
-                    .max(issued / 2)
-            })
             .unwrap_or(0)
             .max(min_bits)
             .max(1);
         let log = EncryptedActivityLog::load(&self.sidecar_path("history"), seed.as_bytes());
-        let settled_bits: u64 = log
-            .entries()
-            .iter()
-            .filter(|e| e.kind == "received" && memo_names_reference(&e.memo, inv))
-            .map(|e| e.amount.bits())
-            .fold(0u64, u64::saturating_add);
+        let settled_bits = paid_towards_reference(&log, inv);
         if settled_bits >= required_bits {
             return format!(
                 r#"{{"paid":true,"amount":"{}","invoice":"{}"}}"#,
@@ -112,6 +99,23 @@ impl LiveWalletGateway {
     }
 }
 
+/// History kind of the network's claim fee on a payment received through a one-time address.
+pub(super) const CLAIM_FEE_KIND: &str = "claim fee";
+
+/// What payers have paid towards `reference`, in bits: every amount this wallet received for it
+/// plus the claim fee the network took out of each on the way in. This is the figure to compare
+/// with a price, exactly; a payment short by one bit is short.
+pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u64 {
+    log.entries()
+        .iter()
+        .filter(|e| {
+            (e.kind == "received" || e.kind == CLAIM_FEE_KIND)
+                && memo_names_reference(&e.memo, reference)
+        })
+        .map(|e| e.amount.bits())
+        .fold(0u64, u64::saturating_add)
+}
+
 /// True if a received payment's memo is for order `reference`, exactly: `ORDER-1` never matches
 /// a payment for `ORDER-10`. Wallets write the reference alone, as `<reference>: <memo>` when the
 /// payment request also had a memo (`xcr_sdk::resolve_stealth_target`), and this gateway records
@@ -125,7 +129,45 @@ pub(super) fn memo_names_reference(memo: &str, reference: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::memo_names_reference;
+    use super::{CLAIM_FEE_KIND, memo_names_reference, paid_towards_reference};
+    use xcr_sdk::EncryptedActivityLog;
+    use xcr_types::Amount;
+
+    #[test]
+    fn a_payment_counts_for_what_the_payer_paid_and_not_a_bit_more() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-gw-paid-towards-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("w.history");
+        let seed = [7u8; 32];
+        let add = |kind: &str, bits: u64, memo: &str| {
+            EncryptedActivityLog::append_and_persist(
+                &path,
+                &seed,
+                kind,
+                Amount::from_bits(bits),
+                "peer".to_owned(),
+                memo,
+            );
+        };
+        // 10,000 paid for ORDER-1: 9,990 arrived and the network kept a 10-bit claim fee.
+        add("received", 9_990, "ORDER-1");
+        add(CLAIM_FEE_KIND, 10, "ORDER-1");
+        // One bit paid for ORDER-2, all of it eaten by nothing: it is still one bit.
+        add("received", 1, "ORDER-2");
+        // Money sent out, and another order's fee, never count.
+        add("sent", 5_000, "ORDER-1");
+        add(CLAIM_FEE_KIND, 10, "ORDER-10");
+        let log = EncryptedActivityLog::load(&path, &seed);
+        assert_eq!(paid_towards_reference(&log, "ORDER-1"), 10_000);
+        assert_eq!(paid_towards_reference(&log, "ORDER-2"), 1);
+        assert_eq!(paid_towards_reference(&log, "ORDER-10"), 10);
+        assert_eq!(paid_towards_reference(&log, ""), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn checkout_status_matches_the_reference_exactly() {

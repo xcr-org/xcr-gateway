@@ -63,11 +63,11 @@ impl LiveWalletGateway {
         let mut claimed_sum = Amount::ZERO;
         let mut memos_json = Vec::new();
         // Check every new output in parallel first, then claim the matches in order.
-        let (fresh, memos): (Vec<StealthOutput>, Vec<Vec<u8>>) = outputs
+        let (fresh, memos): (Vec<StealthOutput>, Vec<(Amount, Vec<u8>)>) = outputs
             .into_iter()
             .filter(|o| !self.scanned_non_mine.contains(&o.0))
             .map(
-                |(one_time_address, _, ephemeral_pub, view_tag, enc_memo, kem_ciphertext)| {
+                |(one_time_address, paid, ephemeral_pub, view_tag, enc_memo, kem_ciphertext)| {
                     (
                         StealthOutput {
                             ephemeral_pub,
@@ -75,13 +75,13 @@ impl LiveWalletGateway {
                             view_tag,
                             one_time_address,
                         },
-                        enc_memo,
+                        (paid, enc_memo),
                     )
                 },
             )
             .unzip();
         let opened = stealth_kp.scan_and_open_many_with_memo_key(&fresh);
-        for ((cand, enc_memo), opened_keys) in fresh.iter().zip(memos).zip(opened) {
+        for ((cand, (paid, enc_memo)), opened_keys) in fresh.iter().zip(memos).zip(opened) {
             let one_time_address = cand.one_time_address;
             if let Some((kdf, memo_key)) = opened_keys {
                 let dec_memo = decrypt_stealth_memo(&memo_key, &enc_memo)
@@ -113,6 +113,20 @@ impl LiveWalletGateway {
                         one_time_address.short_hex(),
                         dec_memo.as_deref().unwrap_or(""),
                     );
+                    // The network takes the claim fee out of what the payer sent. It is written
+                    // down exactly, so a checkout compares what the payer paid with the price
+                    // instead of allowing for a fee it has to guess.
+                    let claim_fee = paid.checked_sub(claimed_amount).unwrap_or(Amount::ZERO);
+                    if !claim_fee.is_zero() {
+                        EncryptedActivityLog::append_and_persist(
+                            &self.sidecar_path("history"),
+                            &master_seed,
+                            super::checkout::CLAIM_FEE_KIND,
+                            claim_fee,
+                            one_time_address.short_hex(),
+                            dec_memo.as_deref().unwrap_or(""),
+                        );
+                    }
                     if let Some(ref wh_url) = self.webhook_url {
                         let u = wh_url.clone();
                         let sec = self.webhook_secret.clone();

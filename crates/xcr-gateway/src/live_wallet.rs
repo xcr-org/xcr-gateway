@@ -26,7 +26,6 @@ use xcr_sdk::{
 use xcr_types::{Address, Amount, Hash32, VaultState};
 use xcr_zk::{AssociationTree, BlindedCommitment};
 
-use self::checkout::memo_names_reference;
 use self::request::{body_string_param, body_u8_param, parse_amount_or_chips, request_host};
 use self::unlock_limiter::UnlockRateLimiter;
 use crate::http_guard::Endpoint;
@@ -1025,30 +1024,19 @@ pub fn serve_live_wallet_gateway_with_options(
                 match crate::agent_pay::Http402Credential::parse_header(auth) {
                     Some(cred) => {
                         let _ = gw.sweep_gateway_stealth_outputs(false);
-                        let settled_bits = gw
+                        let gross_settled = gw
                             .unlocked_seed
                             .as_ref()
                             .map(|s| {
-                                EncryptedActivityLog::load(
-                                    &gw.sidecar_path("history"),
-                                    s.as_bytes(),
+                                checkout::paid_towards_reference(
+                                    &EncryptedActivityLog::load(
+                                        &gw.sidecar_path("history"),
+                                        s.as_bytes(),
+                                    ),
+                                    &cred.challenge_id,
                                 )
-                                .entries()
-                                .iter()
-                                .filter(|e| {
-                                    e.kind == "received"
-                                        && memo_names_reference(&e.memo, &cred.challenge_id)
-                                })
-                                .map(|e| e.amount.bits())
-                                .fold(0u64, u64::saturating_add)
                             })
                             .unwrap_or(0);
-                        let gross_settled = if settled_bits > 0 {
-                            settled_bits
-                                .saturating_add(xcr_types::MIN_BASE_FEE_BITS.saturating_mul(100))
-                        } else {
-                            0
-                        };
                         match gw.http402_gate.verify_and_redeem(
                             &cred,
                             &resource,
@@ -1060,7 +1048,7 @@ pub fn serve_live_wallet_gateway_with_options(
                                 "200 OK",
                                 "application/json",
                                 Cow::Owned(format!(
-                                    r#"{{"authorized":true,"challenge_id":"{}","settled_bits":{settled_bits}}}"#,
+                                    r#"{{"authorized":true,"challenge_id":"{}","settled_bits":{gross_settled}}}"#,
                                     json_escape(&cred.challenge_id)
                                 )),
                             ),
