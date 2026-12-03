@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<title>Credits wallet — pay this site?</title>
+<style>
+  body { margin:0; background:#101418; color:#eef2f6; font:14px system-ui,sans-serif; }
+  main { padding:18px; display:grid; gap:12px; }
+  h1 { font-size:16px; margin:0; }
+  .muted { color:#94a3b8; font-size:12.5px; }
+  .box { background:#181d22; border:1px solid #2a323b; border-radius:12px; padding:12px; display:grid; gap:6px; }
+  .mono { font-family:ui-monospace,monospace; word-break:break-all; }
+  .big { font-size:22px; font-weight:700; }
+  .row { display:flex; gap:8px; align-items:center; }
+  input { background:#0f1215; border:1px solid #2a323b; color:#eef2f6; padding:6px 8px; border-radius:6px; width:90px; }
+  button { border:none; border-radius:9px; padding:10px 14px; font:700 14px system-ui,sans-serif; cursor:pointer; flex:1; }
+  .pay { background:#76b82a; color:#0b1105; }
+  .no { background:transparent; color:#94a3b8; border:1px solid #2a323b; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>∀ Credits wallet</h1>
+  <div id="idle" class="muted">Waiting for the website's payment request… Websites open this window from a “micropass” button. Nothing is paid unless it fits a budget you gave that site, or you press Pay here.</div>
+
+  <div id="ask" hidden>
+    <div class="box">
+      <div class="muted">This site asks you to pay</div>
+      <div class="big" id="askAmount"></div>
+      <div class="muted">Site</div>
+      <div class="mono" id="askSite"></div>
+      <div class="muted">For</div>
+      <div class="mono" id="askResource"></div>
+    </div>
+    <div class="box" style="margin-top:12px;">
+      <div id="askReason"></div>
+      <div class="muted" id="askBudget"></div>
+    </div>
+    <div class="box" style="margin-top:12px;">
+      <label class="row"><input type="checkbox" id="setBudget" style="width:auto;" /> <span>From now on, pay this site without asking:</span></label>
+      <div class="row muted">up to <input type="text" id="setCeiling" inputmode="decimal" /> XCR at once,</div>
+      <div class="row muted">up to <input type="text" id="setMonthly" inputmode="decimal" /> XCR a month.</div>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <button class="no" id="declineBtn" type="button">Don't pay</button>
+      <button class="pay" id="payBtn" type="button">Pay</button>
+    </div>
+  </div>
+
+  <div id="done" class="box" hidden>
+    <div class="big" id="doneTitle"></div>
+    <div class="muted" id="doneText"></div>
+  </div>
+</main>
+<script>
+  const TOKEN = "__XCR_MICROPASS_TOKEN__";
+  let handled = false, site = null, opener_ = null, challengeId = null, confirmId = null;
+
+  function $(id) { return document.getElementById(id); }
+  function show(id) { ['idle', 'ask', 'done'].forEach(x => { $(x).hidden = x !== id; }); }
+  function api(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'X-XCR-Token': TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(r => r.json()).catch(() => ({ decision: 'failed', error: "The wallet didn't answer." }));
+  }
+
+  function render(r) {
+    if (r.decision === 'paid') {
+      // The one thing the site is ever told, and only the site that asked.
+      opener_.postMessage({
+        type: 'xcr-micropass-result', ok: true,
+        challenge_id: challengeId, authorization: String(r.authorization)
+      }, site);
+      $('doneTitle').textContent = 'Paid ' + r.amount;
+      $('doneText').textContent = r.auto ? 'Within the budget you gave ' + site + '.' : 'To ' + site + '.';
+      show('done');
+      setTimeout(() => window.close(), 1200);
+    } else if (r.decision === 'confirm') {
+      confirmId = r.confirm_id;
+      $('askAmount').textContent = r.amount;
+      $('askSite').textContent = site;
+      $('askResource').textContent = r.resource || '';
+      $('askReason').textContent = r.reason || '';
+      $('askBudget').textContent = r.budget || '';
+      show('ask');
+    } else {
+      // Refused or failed: the site hears nothing.
+      $('doneTitle').textContent = 'Not paid';
+      $('doneText').textContent = r.error || 'The wallet refused this request.';
+      show('done');
+    }
+  }
+
+  window.addEventListener('message', async (ev) => {
+    if (handled || !window.opener || ev.source !== window.opener) return;
+    if (!ev.data || ev.data.type !== 'xcr-micropass-request' || !/^https?:\/\//.test(ev.origin)) return;
+    handled = true;
+    // The site is whoever the browser says sent this message, never what the message claims.
+    site = ev.origin;
+    opener_ = ev.source;
+    const c = ev.data.challenge || {};
+    challengeId = String(c.challenge_id || '');
+    render(await api('/api/micropass/request', {
+      origin: site,
+      challenge_id: challengeId,
+      resource: String(c.resource || ''),
+      recipient: String(c.recipient || ''),
+      amount_bits: String(c.amount_bits || ''),
+      network: String(c.network || ''),
+      expires_unix: String(c.expires_unix || ''),
+      mac: String(c.mac || '')
+    }));
+  });
+
+  $('payBtn').addEventListener('click', async () => {
+    if (!confirmId) return;
+    const body = { confirm_id: confirmId };
+    confirmId = null;
+    if ($('setBudget').checked) {
+      body.ceiling = $('setCeiling').value.trim();
+      body.monthly = $('setMonthly').value.trim();
+    }
+    $('payBtn').disabled = true;
+    render(await api('/api/micropass/confirm', body));
+  });
+  $('declineBtn').addEventListener('click', () => window.close());
+</script>
+</body>
+</html>

@@ -40,6 +40,7 @@ mod http_guard;
 pub mod jsonrpc;
 pub mod live_wallet;
 pub mod merchant;
+pub mod micropass;
 pub mod relay;
 mod standalone;
 pub mod ui;
