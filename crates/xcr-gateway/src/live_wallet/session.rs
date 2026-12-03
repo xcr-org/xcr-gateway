@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Opening the wallet file and building the gateway around it: plain and `XCRENC01`-encrypted
+//! seeds, and the lock, unlock and encrypt requests from the wallet page.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use std::{fs, io};
+
+use xcr_consensus::NetworkProfile;
+use xcr_crypto::{StealthKeypair, domain_hash};
+use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
+use xcr_sdk::{
+    KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, encrypt_wallet_seed,
+    is_encrypted_wallet_bytes, open_wallet_bytes,
+};
+use xcr_types::{Address, Amount, Hash32, VaultState};
+use xcr_zk::{AssociationTree, BlindedCommitment};
+
+use super::unlock_limiter::UnlockRateLimiter;
+use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
+use crate::ui::WALLET_AND_POS_HTML;
+use crate::{generate_csrf_token, json_escape};
+
+impl LiveWalletGateway {
+    pub(super) fn open(
+        wallet_path: &Path,
+        initial_password: Option<&str>,
+        node_addr: SocketAddr,
+        network_label: String,
+        network: NetworkProfile,
+    ) -> io::Result<Self> {
+        let csrf_token = generate_csrf_token();
+        let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
+        if wallet_path.exists() {
+            let raw = fs::read(wallet_path)?;
+            let encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
+            match open_wallet_bytes(&raw, initial_password) {
+                Ok(seed) => Self::from_unlocked(
+                    wallet_path.to_path_buf(),
+                    seed,
+                    encrypted_on_disk,
+                    node_addr,
+                    network_label,
+                    network,
+                    csrf_token,
+                    rendered_wallet_html,
+                ),
+                Err(KeystoreError::PasswordRequired) => Ok(Self {
+                    wallet_path: wallet_path.to_path_buf(),
+                    unlocked_seed: None,
+                    encrypted_on_disk: true,
+                    pocket_addr: Address::default(),
+                    stealth_meta: StealthKeypair::from_seed(&[1u8; 32]).meta_address(),
+                    published_short_code: None,
+                    node_addr,
+                    network_label,
+                    network,
+                    vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
+                    clean_tree: AssociationTree::new(4),
+                    clean_note: BlindedCommitment::commit(Amount::ZERO, &[0u8; 32]),
+                    csrf_token,
+                    rendered_wallet_html,
+                    scanned_non_mine: HashSet::new(),
+                    last_stealth_sweep: None,
+                    webhook_url: None,
+                    webhook_secret: String::new(),
+                    unlock_limiter: UnlockRateLimiter::default(),
+                    issued_invoices: std::collections::BTreeMap::new(),
+                    http402_gate: crate::agent_pay::Http402Gate::new(
+                        StealthKeypair::from_seed(&[1u8; 32])
+                            .meta_address()
+                            .to_uri(),
+                        network.chain_id(),
+                    ),
+                    agent_pocket: crate::agent_pay::ScopedAgentPocket::new(
+                        None,
+                        crate::agent_pay::ScopedAgentPolicy::default(),
+                        network,
+                        node_addr,
+                    ),
+                }),
+                Err(e) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    e.to_string(),
+                )),
+            }
+        } else {
+            if let Some(parent) = wallet_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let seed = xcr_sdk::new_master_seed();
+            let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
+                // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
+                let salt = xcr_crypto::os_random_16();
+                let sealed = encrypt_wallet_seed(&seed, pw, salt, 1)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                fs::write(wallet_path, sealed)?;
+                true
+            } else {
+                write_plain_seed_file(wallet_path, &seed)?;
+                false
+            };
+            Self::from_unlocked(
+                wallet_path.to_path_buf(),
+                ZeroizingSeed::new(seed),
+                encrypted_on_disk,
+                node_addr,
+                network_label,
+                network,
+                csrf_token,
+                rendered_wallet_html,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_unlocked(
+        wallet_path: PathBuf,
+        seed: ZeroizingSeed,
+        encrypted_on_disk: bool,
+        node_addr: SocketAddr,
+        network_label: String,
+        network: NetworkProfile,
+        csrf_token: String,
+        rendered_wallet_html: String,
+    ) -> io::Result<Self> {
+        if !xcr_sdk::is_current_seed(seed.as_bytes()) {
+            if network == NetworkProfile::Mainnet {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to run on Mainnet with wallet {}: seed was made by an earlier pre-2026-11-29 build and can be guessed. Move funds with `xcr-cli move-wallet`.",
+                        wallet_path.display()
+                    ),
+                ));
+            }
+            println!(
+                "Warning: {} was made by an earlier build and its key can be guessed. Move its money with `xcr-cli move-wallet` before mainnet.",
+                wallet_path.display()
+            );
+        }
+        let seed = UnlockedSeed::new(seed, network);
+        let sb = seed.as_bytes();
+        let pocket_kp = xcr_sdk::pocket_keypair(sb);
+        let pocket_addr = pocket_kp.address();
+
+        if let Ok(NodeRpcResponse::PocketInfo { found: false, .. }) = rpc_call(
+            node_addr,
+            &NodeRpcRequest::GetPocket {
+                address: pocket_addr,
+            },
+            LIVE_RPC_TIMEOUT,
+        ) {
+            let _ = rpc_call(
+                node_addr,
+                &NodeRpcRequest::RegisterPocket {
+                    address: pocket_addr,
+                    public_key: pocket_kp.public_key(),
+                    grant_from_miner: Amount::from_credits(20).unwrap(),
+                    daily_limit: Amount::from_credits(25).unwrap(),
+                },
+                LIVE_RPC_TIMEOUT,
+            );
+        }
+
+        let stealth_meta = xcr_sdk::stealth_keypair(sb).meta_address();
+        let vault = VaultState::new(
+            Amount::ZERO,
+            86_400_000,
+            2,
+            domain_hash("XCR.GW.LIVE_VAULT.V1", &[sb]),
+        );
+        let mut clean_tree = AssociationTree::new(4);
+        let clean_note = BlindedCommitment::commit(Amount::from_credits(25).unwrap(), sb);
+        clean_tree.set_clean_leaf(0, clean_note);
+
+        let http402_gate =
+            crate::agent_pay::Http402Gate::new(stealth_meta.to_uri(), network.chain_id());
+        let derived_agent_seed = domain_hash("XCR.GW.SCOPED_AGENT_SEED.V1", &[sb]).0;
+        let agent_pocket = crate::agent_pay::ScopedAgentPocket::new(
+            Some(ZeroizingSeed::new(derived_agent_seed)),
+            crate::agent_pay::ScopedAgentPolicy::default(),
+            network,
+            node_addr,
+        );
+
+        Ok(Self {
+            wallet_path,
+            unlocked_seed: Some(seed),
+            encrypted_on_disk,
+            pocket_addr,
+            stealth_meta,
+            published_short_code: None,
+            node_addr,
+            network_label,
+            network,
+            vault,
+            clean_tree,
+            clean_note,
+            csrf_token,
+            rendered_wallet_html,
+            scanned_non_mine: HashSet::new(),
+            last_stealth_sweep: None,
+            webhook_url: None,
+            webhook_secret: String::new(),
+            unlock_limiter: UnlockRateLimiter::default(),
+            issued_invoices: std::collections::BTreeMap::new(),
+            http402_gate,
+            agent_pocket,
+        })
+    }
+
+    pub(super) fn handle_unlock_or_encrypt(
+        &mut self,
+        peer_ip: IpAddr,
+        password: &str,
+    ) -> (&'static str, String) {
+        let now = Instant::now();
+        if !self.unlock_limiter.check_allowed(peer_ip, now) {
+            return (
+                "429 Too Many Requests",
+                r#"{"ok":false,"error":"too many failed unlock attempts — wait 30 seconds"}"#
+                    .to_owned(),
+            );
+        }
+        if password.is_empty() {
+            return (
+                "400 Bad Request",
+                r#"{"ok":false,"error":"enter a non-empty passphrase"}"#.to_owned(),
+            );
+        }
+        if let Some(ref current_seed) = self.unlocked_seed {
+            // Encrypt wallet on disk with `XCRENC03` (`16 MiB` memory-hard KDF)!
+            let salt = xcr_crypto::os_random_16();
+            match encrypt_wallet_seed(current_seed.master(), password, salt, 1) {
+                Ok(sealed) => {
+                    if let Err(e) = fs::write(&self.wallet_path, sealed) {
+                        return (
+                            "500 Internal Server Error",
+                            format!(
+                                r#"{{"ok":false,"error":"{}"}}"#,
+                                json_escape(&e.to_string())
+                            ),
+                        );
+                    }
+                    self.encrypted_on_disk = true;
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"message":"✓ Wallet encrypted at rest with XCRENC03 16 MiB memory-hard KDF"}"#
+                            .to_owned(),
+                    )
+                }
+                Err(e) => (
+                    "400 Bad Request",
+                    format!(
+                        r#"{{"ok":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    ),
+                ),
+            }
+        } else {
+            let Ok(raw) = fs::read(&self.wallet_path) else {
+                return (
+                    "404 Not Found",
+                    r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
+                );
+            };
+            match open_wallet_bytes(&raw, Some(password)) {
+                Ok(seed) => {
+                    match Self::from_unlocked(
+                        self.wallet_path.clone(),
+                        seed,
+                        is_encrypted_wallet_bytes(&raw),
+                        self.node_addr,
+                        self.network_label.clone(),
+                        self.network,
+                        self.csrf_token.clone(),
+                        self.rendered_wallet_html.clone(),
+                    ) {
+                        Ok(mut reloaded) => {
+                            self.unlock_limiter.record_success(peer_ip);
+                            reloaded.webhook_url = self.webhook_url.clone();
+                            reloaded.webhook_secret = self.webhook_secret.clone();
+                            reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
+                            *self = reloaded;
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"message":"✓ Wallet unlocked"}"#.to_owned(),
+                            )
+                        }
+                        Err(e) => (
+                            "403 Forbidden",
+                            format!(
+                                r#"{{"ok":false,"error":"{}"}}"#,
+                                json_escape(&e.to_string())
+                            ),
+                        ),
+                    }
+                }
+                Err(e) => {
+                    self.unlock_limiter.record_failure(peer_ip, now);
+                    (
+                        "403 Forbidden",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn write_plain_seed_file(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(&PLAIN_WALLET_MAGIC);
+    out.extend_from_slice(seed);
+    fs::write(path, out)
+}
