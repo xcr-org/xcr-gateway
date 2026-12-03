@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The gateway's own HTTP/1.1: reading a whole request off a socket (strictly), writing a
-//! response, query and JSON string helpers, the session CSRF token, and a small test client.
+//! response (whole, or streamed with `Transfer-Encoding: chunked`), query and JSON string
+//! helpers, the session CSRF token, and a small client that reads a response as it arrives.
 
-use std::io::{self, BufWriter, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use xcr_crypto::domain_hash;
 
@@ -27,6 +29,374 @@ pub(crate) fn write_http_response(
     );
     let _ = bw.write_all(body);
     let _ = bw.flush();
+}
+
+/// A response sent piece by piece with HTTP/1.1 `Transfer-Encoding: chunked`.
+///
+/// [`Self::finish`] writes the terminating zero-length chunk. A response dropped without it ends
+/// when the socket closes, which every HTTP client reports as a truncated body: that is how a
+/// stream cut short (for example because payment stopped) differs from one that ran to its end.
+pub(crate) struct ChunkedResponse {
+    stream: TcpStream,
+}
+
+impl ChunkedResponse {
+    /// Sends the status line and headers. `extra_headers` is whole `Name: value\r\n` lines.
+    pub(crate) fn begin(
+        mut stream: TcpStream,
+        status: &str,
+        content_type: &str,
+        extra_headers: &str,
+    ) -> io::Result<Self> {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.flush()?;
+        Ok(Self { stream })
+    }
+
+    /// Sends `data` as one chunk, flushed at once. Empty data sends nothing (an empty chunk
+    /// would end the response).
+    pub(crate) fn write_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut frame = Vec::with_capacity(data.len() + 20);
+        write!(frame, "{:x}\r\n", data.len())?;
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
+        self.stream.write_all(&frame)?;
+        self.stream.flush()
+    }
+
+    /// Ends the response cleanly.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        self.stream.write_all(b"0\r\n\r\n")?;
+        self.stream.flush()
+    }
+}
+
+/// True if the request line names HTTP/1.1 (the only version that can receive a chunked response).
+pub(crate) fn is_http_1_1(raw_http: &str) -> bool {
+    raw_http
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(2))
+        .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.1"))
+}
+
+/// Largest response head [`HttpResponseStream`] reads.
+const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
+
+enum BodyFraming {
+    /// `Transfer-Encoding: chunked`; `left` bytes remain in the current chunk.
+    Chunked { left: u64, first: bool },
+    /// `Content-Length`; `left` bytes remain.
+    Length(u64),
+    /// Neither: the body runs until the server closes the connection.
+    UntilClose,
+}
+
+/// An HTTP/1.1 response read as it arrives: the head first, then the body through [`Read`],
+/// whichever way the server framed it (chunked, `Content-Length`, or until close).
+///
+/// `read` returns `Ok(0)` only at a clean end of the body. A chunked or `Content-Length` body
+/// cut short is `ErrorKind::UnexpectedEof`.
+pub struct HttpResponseStream {
+    reader: BufReader<TcpStream>,
+    /// The status code.
+    pub status: u16,
+    headers: Vec<(String, String)>,
+    framing: BodyFraming,
+    finished: bool,
+}
+
+/// Splits `http://host[:port]/path` into `host[:port]` and `/path`.
+pub fn parse_http_url(url: &str) -> io::Result<(String, String)> {
+    let bad = |m: &'static str| io::Error::new(io::ErrorKind::InvalidInput, m);
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| bad("only http:// URLs are supported (this gateway has no TLS)"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty()
+        || host_port.contains(['@', ' ', '\r', '\n'])
+        || path.contains([' ', '\r', '\n'])
+    {
+        return Err(bad("malformed http:// URL"));
+    }
+    Ok((host_port.to_owned(), path.to_owned()))
+}
+
+impl HttpResponseStream {
+    /// Sends one request to `addr` and reads the response head. `headers` is whole
+    /// `Name: value\r\n` lines; `Host`, `Content-Length` and `Connection: close` are added.
+    pub fn start(
+        addr: SocketAddr,
+        host: &str,
+        method: &str,
+        target: &str,
+        headers: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let _ = stream.set_nodelay(true);
+        let head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body)?;
+        stream.flush()?;
+        Self::read_head(stream)
+    }
+
+    /// [`Self::start`] for an `http://host[:port]/path` URL.
+    pub fn start_url(
+        url: &str,
+        method: &str,
+        headers: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let (host_port, path) = parse_http_url(url)?;
+        let spec = if host_port
+            .rsplit_once(':')
+            .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            host_port.clone()
+        } else {
+            format!("{host_port}:80")
+        };
+        let addr = spec
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "host lookup failed"))?;
+        Self::start(addr, &host_port, method, &path, headers, body, timeout)
+    }
+
+    fn read_head(stream: TcpStream) -> io::Result<Self> {
+        let bad = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
+        let mut reader = BufReader::with_capacity(16 * 1024, stream);
+        let mut total = 0usize;
+        let mut read_line = |reader: &mut BufReader<TcpStream>| -> io::Result<String> {
+            let mut line = Vec::new();
+            let n = reader
+                .by_ref()
+                .take((MAX_RESPONSE_HEAD_BYTES - total) as u64 + 1)
+                .read_until(b'\n', &mut line)?;
+            total += n;
+            if n == 0 || total > MAX_RESPONSE_HEAD_BYTES || line.last() != Some(&b'\n') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete or oversized HTTP response head",
+                ));
+            }
+            Ok(String::from_utf8_lossy(&line).trim_end().to_owned())
+        };
+        let status_line = read_line(&mut reader)?;
+        let status = status_line
+            .strip_prefix("HTTP/1.")
+            .and_then(|r| r.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| bad("malformed HTTP status line"))?;
+        let mut headers = Vec::new();
+        loop {
+            let line = read_line(&mut reader)?;
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
+            }
+        }
+        let find = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let framing = if find("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            BodyFraming::Chunked {
+                left: 0,
+                first: true,
+            }
+        } else if let Some(len) = find("content-length") {
+            BodyFraming::Length(
+                len.parse::<u64>()
+                    .map_err(|_| bad("invalid Content-Length in response"))?,
+            )
+        } else {
+            BodyFraming::UntilClose
+        };
+        Ok(Self {
+            reader,
+            status,
+            headers,
+            framing,
+            finished: false,
+        })
+    }
+
+    /// The value of response header `name` (any case).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// True once the body has been read to its clean end.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Reads the rest of the body, refusing more than `max_bytes`.
+    pub fn read_to_end_limited(&mut self, max_bytes: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = self.read(&mut buf)?;
+            if n == 0 {
+                return Ok(out);
+            }
+            if out.len() + n > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response body exceeds limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn chunk_line(&mut self) -> io::Result<String> {
+        let mut line = Vec::new();
+        let n = self
+            .reader
+            .by_ref()
+            .take(1024)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 || line.last() != Some(&b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunked response ended without its terminating chunk",
+            ));
+        }
+        Ok(String::from_utf8_lossy(&line).trim_end().to_owned())
+    }
+}
+
+impl Read for HttpResponseStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.finished || buf.is_empty() {
+            return Ok(0);
+        }
+        let cut = || io::Error::new(io::ErrorKind::UnexpectedEof, "response body cut short");
+        match self.framing {
+            BodyFraming::UntilClose => {
+                let n = self.reader.read(buf)?;
+                if n == 0 {
+                    self.finished = true;
+                }
+                Ok(n)
+            }
+            BodyFraming::Length(left) => {
+                if left == 0 {
+                    self.finished = true;
+                    return Ok(0);
+                }
+                let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+                let n = self.reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(cut());
+                }
+                self.framing = BodyFraming::Length(left - n as u64);
+                if left == n as u64 {
+                    self.finished = true;
+                }
+                Ok(n)
+            }
+            BodyFraming::Chunked { left, first } => {
+                let mut left = left;
+                if left == 0 {
+                    if !first {
+                        // The CRLF that closes the previous chunk's data.
+                        let sep = self.chunk_line()?;
+                        if !sep.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "malformed chunk terminator",
+                            ));
+                        }
+                    }
+                    let size_line = self.chunk_line()?;
+                    let hex = size_line.split(';').next().unwrap_or("").trim();
+                    left = u64::from_str_radix(hex, 16).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "malformed chunk size")
+                    })?;
+                    if left == 0 {
+                        // Trailers, if any, up to the blank line.
+                        while !self.chunk_line()?.is_empty() {}
+                        self.finished = true;
+                        return Ok(0);
+                    }
+                }
+                let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+                let n = self.reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(cut());
+                }
+                self.framing = BodyFraming::Chunked {
+                    left: left - n as u64,
+                    first: false,
+                };
+                Ok(n)
+            }
+        }
+    }
+}
+
+/// Makes one HTTP/1.1 request to `addr` and returns `(status, response head, body)`. `headers` is
+/// whole `Name: value\r\n` lines. For local programs and tests; the body is capped at 1 MiB.
+pub fn http_exchange(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &str,
+    body: &[u8],
+) -> io::Result<(u16, String, String)> {
+    let mut resp = HttpResponseStream::start(
+        addr,
+        &addr.to_string(),
+        method,
+        target,
+        headers,
+        body,
+        Duration::from_secs(20),
+    )?;
+    let raw = resp.read_to_end_limited(1024 * 1024)?;
+    let head = resp
+        .headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    Ok((
+        resp.status,
+        head,
+        String::from_utf8_lossy(&raw).into_owned(),
+    ))
 }
 
 /// Helper for tests and local scripts to issue an HTTP/1.1 request to `addr`.
