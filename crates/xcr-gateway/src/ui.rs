@@ -356,7 +356,7 @@ pub const WALLET_AND_POS_HTML: &str = r##"<!DOCTYPE html>
       <!-- 19. Proof of reserves -->
       <div class="card">
         <h2>19. Private proof of reserves</h2>
-        <span style="color:var(--muted);font-size:12px;">Prove this wallet holds at least what you owe customers without showing any balance or customer. Paste one <span class="mono">customer id,balance</span> per line. Publishing writes <span class="mono">/api/reserves</span> for anyone to check; give each customer their own entry, privately.</span>
+        <span style="color:var(--muted);font-size:12px;">Prove this wallet holds at least what you owe customers without showing any balance or customer. Paste one <span class="mono">customer id,balance</span> per line. Publishing writes <span class="mono">/api/reserves</span> for anyone to check; give each customer their own entry, privately. They check it with their customer id exactly as you list it here and the balance they expect, so an entry only works for the customer it was made for.</span>
         <div style="display:flex;gap:6px;">
           <input type="text" id="resLabel" placeholder="Report name (your shop or exchange)" style="flex:2" />
           <input type="number" id="resPad" placeholder="Pad to N entries" min="0" style="flex:1" />

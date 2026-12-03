@@ -435,13 +435,94 @@ fn reserves_report_is_checked_against_live_balances() {
     let report_path = xcr_gateway::merchant::reserves_path(&exchange);
     fs::write(&report_path, built.report.to_text()).unwrap();
 
-    // Anyone checks the published report; Alice checks her own entry.
+    // Anyone checks the published report, with nothing of their own.
     let url = format!("http://{gw}/api/reserves");
+    let anyone = check_reserves(&url, "", "", None, node).unwrap();
+    assert!(anyone.ok, "{}", anyone.message);
+    assert_eq!(anyone.your_balance, None);
+    assert_eq!(anyone.entries, 8);
+
+    // Alice checks her own entry, under the id the exchange knows her by and the balance she
+    // expects.
+    assert_eq!(built.entries[0].0, "alice@example");
     let alice_entry = &built.entries[0].1;
-    let ok = check_reserves(&url, alice_entry, node).unwrap();
+    let ok = check_reserves(&url, alice_entry, "alice@example", Some(xcr("12.5")), node).unwrap();
     assert!(ok.ok, "{}", ok.message);
     assert_eq!(ok.your_balance, Some(xcr("12.5")));
     assert_eq!(ok.entries, 8);
+    assert!(
+        ok.message.contains("counted for alice@example"),
+        "{}",
+        ok.message
+    );
+
+    // XCR-19: an entry counts only for the customer it was made for. Bob, handed Alice's entry
+    // instead of his own, is refused even though he expects less than it counts.
+    let bob = check_reserves(&url, alice_entry, "bob@example", Some(xcr("3")), node).unwrap();
+    assert!(!bob.ok);
+    assert_eq!(bob.your_balance, None);
+    assert!(
+        bob.message.contains("made for a different customer id"),
+        "{}",
+        bob.message
+    );
+    // His own entry checks under his own id.
+    assert_eq!(built.entries[1].0, "bob@example");
+    let bob_entry = &built.entries[1].1;
+    let ok = check_reserves(&url, bob_entry, "bob@example", Some(xcr("3")), node).unwrap();
+    assert!(ok.ok, "{}", ok.message);
+    assert_eq!(ok.your_balance, Some(xcr("3")));
+
+    // Alice, expecting more than the report counts for her, is refused too.
+    let low = check_reserves(
+        &url,
+        alice_entry,
+        "alice@example",
+        Some(xcr("12.500001")),
+        node,
+    )
+    .unwrap();
+    assert!(!low.ok);
+    assert_eq!(low.your_balance, None);
+    assert!(
+        low.message.contains("you expected at least"),
+        "{}",
+        low.message
+    );
+
+    // An entry is never checked on its own: the id and the balance must both be given.
+    assert!(check_reserves(&url, alice_entry, "", Some(xcr("12.5")), node).is_err());
+    assert!(check_reserves(&url, alice_entry, "alice@example", None, node).is_err());
+
+    // The apps send the same check as an action, carrying the id and balance with the entry.
+    let ctx = MerchantCtx {
+        seed: None,
+        node,
+        dir: &dir,
+        network: "practice",
+        now_unix: now(),
+    };
+    let mut view = MerchantView::default();
+    let check = |customer_id: &str, view: &mut MerchantView| {
+        run_merchant(
+            MerchantAction::CheckReserves {
+                report: url.clone(),
+                entry: alice_entry.clone(),
+                customer_id: customer_id.to_owned(),
+                expected_balance: Some(xcr("12.5")),
+            },
+            &ctx,
+            view,
+        )
+    };
+    check("alice@example", &mut view).unwrap();
+    assert!(view.reserves.as_ref().unwrap().ok);
+    let refused = check("bob@example", &mut view).unwrap_err();
+    assert!(
+        refused.contains("made for a different customer id"),
+        "{refused}"
+    );
+    assert!(!view.reserves.as_ref().unwrap().ok);
 
     // An exchange that owes more than it holds can't make a report.
     let short = xcr_cli::merchant::build_reserves(
@@ -464,7 +545,8 @@ fn reserves_report_is_checked_against_live_balances() {
         node,
     )
     .unwrap();
-    let moved = check_reserves(&url, alice_entry, node).unwrap();
+    let moved =
+        check_reserves(&url, alice_entry, "alice@example", Some(xcr("12.5")), node).unwrap();
     assert!(!moved.ok);
     assert!(
         moved.message.contains("Ask for a fresh report"),
