@@ -25,7 +25,8 @@
 //!    every `voucher_interval_units` units received.
 //! 5. `POST /api/402/stream/close?session=ID`, or the stream simply ending, settles the highest
 //!    voucher. `GET /api/402/stream/status?session=ID` shows what was delivered, paid and settled
-//!    (`state` is `open`, `streaming`, `settling`, then `ended`).
+//!    (`state` is `open`, `streaming`, `settling`, then `ended`), and whether the channel has
+//!    been closed and the rest of the deposit returned (`deposit_returned`).
 //!
 //! # What each side can lose
 //!
@@ -44,7 +45,22 @@
 //!   never stalls the stream. A buyer that chooses to sign ahead of delivery risks exactly the
 //!   amount it signed ahead, and never more than its channel deposit; the gateway refuses
 //!   vouchers above `cost(max_units)`, which it could never earn. The unspent deposit is the
-//!   payer's again once the channel expires (the node's channel-close rule).
+//!   payer's again once the channel expires: see below.
+//!
+//! # The rest of the deposit
+//!
+//! At `core-0.5.3` the node's channel close pays the seller the voucher's amount and, if the
+//! channel has not expired, leaves the rest in escrow; a close at or after the expiry (which
+//! needs no voucher and no signature) returns it to the payer. So the gateway remembers every
+//! channel it opened a session on, also across restarts, and closes each one when it expires
+//! ([`StreamHub::housekeeping`]): the payer gets the unspent deposit back without asking, a few
+//! seconds after `expiry_unix`. A voucher the node has not taken by then is submitted first and
+//! holds the refund back for at most [`REFUND_GRACE_SECS`]. A payer can also close an expired
+//! channel itself ([`crate::agent_pay::ScopedAgentPocket::reclaim_stream_deposits`]); it cannot
+//! have the rest any earlier than the expiry it signed.
+//!
+//! What each settled voucher paid is queued for the seller's history
+//! ([`StreamHub::drain_income`]).
 //!
 //! Neither bound is a tuned constant: both follow from the three numbers in the challenge.
 //!
@@ -63,7 +79,8 @@
 //! At most [`MAX_STREAM_SESSIONS`] sessions run at once. A session keeps one voucher (the highest;
 //! at most [`PayChanVoucher::MAX_RAW_LEN`] bytes), and its stream buffers at most
 //! [`MAX_UNIT_BYTES`] of upstream data. Vouchers waiting to be settled are kept on disk, one small
-//! file per channel, and at most [`MAX_PENDING_SETTLEMENTS`] of them.
+//! file per channel, and at most [`MAX_PENDING_SETTLEMENTS`] of them. Channels waiting for their
+//! expiry are one small file each too, at most 1,024; beyond that no new session opens.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
@@ -95,7 +112,8 @@ pub const MAX_PENDING_SETTLEMENTS: usize = 256;
 pub const MAX_UNIT_BYTES: usize = 64 * 1024;
 /// How long a streaming challenge can be used.
 pub const STREAM_CHALLENGE_TTL_SECS: u64 = 300;
-/// A channel must outlive the session by this long, so the gateway can settle before it expires.
+/// A channel must outlive the session by this long, so the gateway can settle before it expires:
+/// the default of [`StreamResource::settle_margin_secs`].
 pub const SETTLE_MARGIN_SECS: u64 = 300;
 /// Most finished sessions remembered for `GET /api/402/stream/status`.
 const MAX_ENDED_SESSIONS: usize = 64;
@@ -103,6 +121,11 @@ const MAX_ENDED_SESSIONS: usize = 64;
 const MAX_KNOWN_CHANNELS: usize = 1_024;
 /// Most used challenge ids remembered (they also expire after [`STREAM_CHALLENGE_TTL_SECS`]).
 const MAX_USED_CHALLENGES: usize = 8_192;
+/// Most payments from streams waiting to be written to the seller's history.
+const MAX_QUEUED_INCOME: usize = 1_024;
+/// After a channel expires, a voucher the node has not taken yet holds the payer's refund back
+/// for at most this long: the seller's last chance to be paid from that channel.
+pub const REFUND_GRACE_SECS: u64 = 600;
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -220,12 +243,16 @@ pub struct StreamResource {
     pub max_session_secs: u64,
     /// A stream waiting for a voucher gives up after this long.
     pub stall_timeout_secs: u64,
+    /// A channel must outlive the session by this long, so the gateway can settle before the
+    /// channel expires ([`SETTLE_MARGIN_SECS`] unless the seller chooses otherwise).
+    pub settle_margin_secs: u64,
 }
 
 impl StreamResource {
     /// Parses `NAME,unit=sse-event,price_pico=250000,interval=20,credit=40,max_units=100000,upstream=http://127.0.0.1:9000/v1/stream`
     /// (`--stream`). `upstream=` comes last and takes the rest of the text. Optional:
-    /// `max_secs=` (default 600) and `stall_secs=` (default 15).
+    /// `max_secs=` (default 600), `stall_secs=` (default 15) and `margin_secs=` (default
+    /// [`SETTLE_MARGIN_SECS`]).
     pub fn parse_spec(spec: &str) -> Result<Self, String> {
         let (head, upstream) = spec
             .split_once(",upstream=")
@@ -239,6 +266,7 @@ impl StreamResource {
         let mut max_units = None;
         let mut max_secs = 600u64;
         let mut stall_secs = 15u64;
+        let mut margin_secs = SETTLE_MARGIN_SECS;
         for part in parts {
             let (k, v) = part
                 .split_once('=')
@@ -261,6 +289,7 @@ impl StreamResource {
                 "max_units" => max_units = Some(num()?),
                 "max_secs" => max_secs = num()?,
                 "stall_secs" => stall_secs = num()?,
+                "margin_secs" => margin_secs = num()?,
                 other => return Err(format!("unknown stream option `{other}`")),
             }
         }
@@ -276,6 +305,7 @@ impl StreamResource {
             },
             max_session_secs: max_secs,
             stall_timeout_secs: stall_secs,
+            settle_margin_secs: margin_secs,
         };
         res.validate()?;
         Ok(res)
@@ -298,12 +328,16 @@ impl StreamResource {
         if self.stall_timeout_secs == 0 || self.stall_timeout_secs > self.max_session_secs {
             return Err("stall_secs must be between 1 and max_secs".into());
         }
+        if self.settle_margin_secs == 0 || self.settle_margin_secs > 86_400 {
+            return Err("margin_secs must be between 1 and 86400".into());
+        }
         self.terms.validate()
     }
 
     /// How long a channel must still have to run when a session opens on it.
     pub fn min_channel_ttl_secs(&self) -> u64 {
-        self.max_session_secs.saturating_add(SETTLE_MARGIN_SECS)
+        self.max_session_secs
+            .saturating_add(self.settle_margin_secs)
     }
 }
 
@@ -642,6 +676,9 @@ impl Session {
 struct EndedSession {
     id: String,
     channel_id: Hash32,
+    channel_expiry_unix: u64,
+    /// The node has closed the channel, which returns what was left of the deposit to the payer.
+    deposit_returned: bool,
     reason: &'static str,
     delivered_units: u64,
     paid_bits: u64,
@@ -660,6 +697,68 @@ struct KnownChannel {
     expiry_unix: u64,
 }
 
+/// A channel a session was opened on, whose deposit has not gone back to its payer yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenChannel {
+    expiry_unix: u64,
+    /// What this gateway knows the node has paid out of the channel so far, in bits.
+    settled_bits: u64,
+    /// The stream it was last used for.
+    resource: String,
+}
+
+impl OpenChannel {
+    fn to_line(&self) -> String {
+        format!(
+            "{} {} {}",
+            self.expiry_unix, self.settled_bits, self.resource
+        )
+    }
+
+    fn from_line(line: &str) -> Option<Self> {
+        let mut parts = line.trim().splitn(3, ' ');
+        Some(Self {
+            expiry_unix: parts.next()?.parse().ok()?,
+            settled_bits: parts.next()?.parse().ok()?,
+            resource: parts.next()?.to_owned(),
+        })
+    }
+}
+
+/// What a settled voucher paid this gateway: one line of the seller's history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamIncome {
+    pub channel_id: Hash32,
+    /// The stream that was sold.
+    pub resource: String,
+    pub amount: Amount,
+    /// The channel's cumulative amount after this payment: with the channel id, what names it.
+    pub cumulative_bits: u64,
+}
+
+impl StreamIncome {
+    fn file_name(&self) -> String {
+        format!(
+            "{}.{}.income",
+            self.channel_id.to_hex(),
+            self.cumulative_bits
+        )
+    }
+
+    fn from_file(name: &str, text: &str) -> Option<Self> {
+        let mut name_parts = name.strip_suffix(".income")?.splitn(2, '.');
+        let channel_id = xcr_sdk::hex_decode_array::<32>(name_parts.next()?).map(Hash32)?;
+        let cumulative_bits = name_parts.next()?.parse().ok()?;
+        let (amount, resource) = text.trim().split_once(' ')?;
+        Some(Self {
+            channel_id,
+            resource: resource.to_owned(),
+            amount: Amount::from_bits(amount.parse().ok()?),
+            cumulative_bits,
+        })
+    }
+}
+
 struct HubState {
     resources: Vec<StreamResource>,
     used_challenges: BTreeSet<String>,
@@ -669,6 +768,10 @@ struct HubState {
     /// Highest vouchers of finished sessions, not yet settled on chain.
     pending: BTreeMap<Hash32, PayChanVoucher>,
     channels: BTreeMap<Hash32, KnownChannel>,
+    /// Channels to close once they expire, so their payers get the rest of the deposit back.
+    open_channels: BTreeMap<Hash32, OpenChannel>,
+    /// Settled payments not yet in the seller's history ([`StreamHub::drain_income`]).
+    income: VecDeque<StreamIncome>,
 }
 
 /// What [`StreamHub::wait_for_allowance`] decided.
@@ -704,17 +807,36 @@ impl StreamHub {
         store_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         let mut pending = BTreeMap::new();
+        let mut open_channels = BTreeMap::new();
+        let mut income = VecDeque::new();
         if let Some(dir) = &store_dir
             && let Ok(entries) = std::fs::read_dir(dir)
         {
-            for entry in entries.flatten().take(MAX_PENDING_SETTLEMENTS * 2) {
+            let most = MAX_PENDING_SETTLEMENTS + MAX_KNOWN_CHANNELS + MAX_QUEUED_INCOME;
+            for entry in entries.flatten().take(most * 2) {
                 let path = entry.path();
-                if path.extension().is_some_and(|e| e == "voucher")
-                    && let Ok(text) = std::fs::read_to_string(&path)
-                    && let Some(v) = PayChanVoucher::from_uri(&text)
-                    && pending.len() < MAX_PENDING_SETTLEMENTS
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if name.ends_with(".voucher") {
+                    if let Some(v) = PayChanVoucher::from_uri(&text)
+                        && pending.len() < MAX_PENDING_SETTLEMENTS
+                    {
+                        pending.insert(v.channel_id, v);
+                    }
+                } else if let Some(hex) = name.strip_suffix(".channel") {
+                    if let Some(id) = xcr_sdk::hex_decode_array::<32>(hex).map(Hash32)
+                        && let Some(ch) = OpenChannel::from_line(&text)
+                        && open_channels.len() < MAX_KNOWN_CHANNELS
+                    {
+                        open_channels.insert(id, ch);
+                    }
+                } else if let Some(paid) = StreamIncome::from_file(&name, &text)
+                    && income.len() < MAX_QUEUED_INCOME
                 {
-                    pending.insert(v.channel_id, v);
+                    income.push_back(paid);
                 }
             }
         }
@@ -727,6 +849,8 @@ impl StreamHub {
                 ended: VecDeque::new(),
                 pending,
                 channels: BTreeMap::new(),
+                open_channels,
+                income,
             }),
             wake: Condvar::new(),
             node_addr,
@@ -737,8 +861,9 @@ impl StreamHub {
         })
     }
 
-    /// Starts the thread that ends sessions whose time is up and retries settlements the node
-    /// did not take. It stops when the hub is dropped.
+    /// Starts the thread that ends sessions whose time is up, retries settlements the node did
+    /// not take, and closes expired channels so their payers get the unspent deposit back. It
+    /// stops when the hub is dropped.
     pub fn spawn_housekeeping(self: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(self);
         std::thread::spawn(move || {
@@ -770,6 +895,133 @@ impl StreamHub {
         }
         for channel_id in pending {
             self.settle(&channel_id);
+        }
+        self.return_expired_deposits(now);
+    }
+
+    /// Closes every channel whose time is up, which is what makes the node pay the rest of its
+    /// deposit back to the payer: the payer does not have to ask.
+    ///
+    /// At `core-0.5.3` a close before the channel's expiry pays the seller and leaves the rest
+    /// in escrow; only a close at or after the expiry returns it. That close needs no voucher
+    /// and no signature, so the gateway sends it itself. A voucher the node has not taken yet
+    /// goes first, and holds the refund back for at most [`REFUND_GRACE_SECS`].
+    fn return_expired_deposits(&self, now: u64) {
+        let due: Vec<(Hash32, bool)> = {
+            let st = self.lock();
+            st.open_channels
+                .iter()
+                .filter(|(id, ch)| {
+                    now >= ch.expiry_unix
+                        && !st.sessions.values().any(|s| s.channel.channel_id == **id)
+                })
+                .map(|(id, ch)| {
+                    let hold = st.pending.contains_key(id)
+                        && now < ch.expiry_unix.saturating_add(REFUND_GRACE_SECS);
+                    (*id, hold)
+                })
+                .collect()
+        };
+        for (channel_id, hold) in due {
+            if hold {
+                continue;
+            }
+            let resp = rpc_call(
+                self.node_addr,
+                &NodeRpcRequest::ClosePayChannel {
+                    channel_id,
+                    cumulative_amount: Amount::ZERO,
+                    voucher_sig65: Vec::new(),
+                },
+                RPC_TIMEOUT,
+            );
+            match resp {
+                // Closed now, or closed already (by the payer, or by a voucher settled after
+                // the expiry): either way the deposit is back.
+                Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
+                    self.forget_channel(&channel_id, true);
+                }
+                // The node never had it (the open was refused, or its ledger was reset).
+                Ok(NodeRpcResponse::ContractReceipt { message, .. })
+                    if message.contains("PayChan not found") =>
+                {
+                    self.forget_channel(&channel_id, false);
+                }
+                // Not expired by the node's clock yet, or some other refusal: next round.
+                Ok(_) => {}
+                // The node is away: no point asking it about the other channels now.
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn channel_path(&self, channel_id: &Hash32) -> Option<PathBuf> {
+        self.store_dir
+            .as_ref()
+            .map(|d| d.join(format!("{}.channel", channel_id.to_hex())))
+    }
+
+    /// Writes `text` to `path` whole, or not at all.
+    fn write_file(path: &std::path::Path, text: &str) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Records that `channel` is open on chain and must be closed when it expires. Kept on disk
+    /// too, so a gateway that restarts still returns the deposit.
+    fn remember_channel(&self, channel: &ChannelState, resource: &str) {
+        let mut st = self.lock();
+        let record = st
+            .open_channels
+            .entry(channel.channel_id)
+            .or_insert(OpenChannel {
+                expiry_unix: channel.expiry_unix,
+                settled_bits: channel.base_bits,
+                resource: String::new(),
+            });
+        record.resource = resource.to_owned();
+        let line = record.to_line();
+        drop(st);
+        if let Some(path) = self.channel_path(&channel.channel_id) {
+            let _ = Self::write_file(&path, &line);
+        }
+    }
+
+    fn forget_channel(&self, channel_id: &Hash32, returned: bool) {
+        let mut st = self.lock();
+        st.open_channels.remove(channel_id);
+        if returned {
+            for e in st.ended.iter_mut().filter(|e| e.channel_id == *channel_id) {
+                e.deposit_returned = true;
+            }
+        }
+        drop(st);
+        if let Some(path) = self.channel_path(channel_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Channels this gateway still has to close when they expire.
+    pub fn channels_awaiting_expiry(&self) -> usize {
+        self.lock().open_channels.len()
+    }
+
+    /// Hands every settled payment not yet in the seller's history to `record`, once each.
+    ///
+    /// The hub has no wallet key, so it cannot write the (encrypted) history itself: the gateway
+    /// calls this from its own loop while the wallet is unlocked. Until then the payments wait
+    /// here, and on disk.
+    pub fn drain_income(&self, mut record: impl FnMut(&StreamIncome)) {
+        let queued: Vec<StreamIncome> = self.lock().income.drain(..).collect();
+        for paid in queued {
+            record(&paid);
+            if let Some(dir) = &self.store_dir {
+                let _ = std::fs::remove_file(dir.join(paid.file_name()));
+            }
         }
     }
 
@@ -849,6 +1101,9 @@ impl StreamHub {
         if st.pending.len() >= MAX_PENDING_SETTLEMENTS {
             return Err("settlement backlog is full; try again later");
         }
+        if st.open_channels.len() >= MAX_KNOWN_CHANNELS {
+            return Err("too many channels are waiting for their expiry; try again later");
+        }
         drop(st);
         let payer = req.payer();
         if payer == self.payee {
@@ -878,6 +1133,7 @@ impl StreamHub {
         &self,
         req: &StreamOpenRequest,
         channel_id: Hash32,
+        settle_margin_secs: u64,
         now: u64,
     ) -> Result<ChannelState, String> {
         let resp = rpc_call(
@@ -948,7 +1204,7 @@ impl StreamHub {
             if let Some(v) = st.pending.get(&channel_id) {
                 state.base_bits = state.base_bits.max(v.cumulative_amount.bits());
             }
-            if state.expiry_unix < now.saturating_add(SETTLE_MARGIN_SECS) {
+            if state.expiry_unix < now.saturating_add(settle_margin_secs) {
                 return Err("that channel is about to expire".into());
             }
         }
@@ -959,7 +1215,8 @@ impl StreamHub {
     /// records the session. Returns the session id and the JSON answer.
     pub fn open_session(&self, req: &StreamOpenRequest, now: u64) -> Result<String, String> {
         let (res, channel_id) = self.check_open(req, now)?;
-        let channel = self.open_on_chain(req, channel_id, now)?;
+        let channel = self.open_on_chain(req, channel_id, res.settle_margin_secs, now)?;
+        self.remember_channel(&channel, &res.name);
         let challenge_id = StreamChallenge::parse_header(&req.challenge_header)
             .map(|c| c.challenge_id)
             .unwrap_or_default();
@@ -1015,9 +1272,11 @@ impl StreamHub {
                 expiry_unix: channel.expiry_unix,
             });
         let id = hex_encode(&os_random_16());
-        let deadline_unix = now
-            .saturating_add(resource.max_session_secs)
-            .min(channel.expiry_unix.saturating_sub(SETTLE_MARGIN_SECS));
+        let deadline_unix = now.saturating_add(resource.max_session_secs).min(
+            channel
+                .expiry_unix
+                .saturating_sub(resource.settle_margin_secs),
+        );
         st.sessions.insert(
             id.clone(),
             Session {
@@ -1055,15 +1314,10 @@ impl StreamHub {
     }
 
     fn store_voucher(&self, v: &PayChanVoucher) -> io::Result<()> {
-        let Some(path) = self.voucher_path(&v.channel_id) else {
-            return Ok(());
-        };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        match self.voucher_path(&v.channel_id) {
+            Some(path) => Self::write_file(&path, &v.to_uri()),
+            None => Ok(()),
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, v.to_uri())?;
-        std::fs::rename(&tmp, &path)
     }
 
     /// Takes a voucher for session `id`. It is accepted only if it is for the session's channel,
@@ -1111,7 +1365,8 @@ impl StreamHub {
         if v.channel_id != s.channel.channel_id {
             return Err(VoucherError::WrongChannel);
         }
-        if now >= s.deadline_unix || now.saturating_add(SETTLE_MARGIN_SECS) > s.channel.expiry_unix
+        if now >= s.deadline_unix
+            || now.saturating_add(s.resource.settle_margin_secs) > s.channel.expiry_unix
         {
             return Err(VoucherError::Expired);
         }
@@ -1246,6 +1501,8 @@ impl StreamHub {
             st.ended.push_back(EndedSession {
                 id: id.to_owned(),
                 channel_id: s.channel.channel_id,
+                channel_expiry_unix: s.channel.expiry_unix,
+                deposit_returned: false,
                 reason,
                 delivered_units: s.delivered_units,
                 paid_bits,
@@ -1307,24 +1564,60 @@ impl StreamHub {
             },
             RPC_TIMEOUT,
         );
-        let (done, note) = match resp {
+        // `on_chain` is what the node says the channel has paid out in all (for a channel it had
+        // already closed, that can be less than this voucher: it came too late).
+        let (done, on_chain, note) = match resp {
             Ok(NodeRpcResponse::ContractReceipt {
                 accepted: true,
+                amount,
                 message,
                 ..
-            }) => (true, message),
+            }) => (true, Some(amount.bits()), message),
             // The chain is already at or past this voucher (a later one was settled, or the
             // channel was closed with it): there is nothing more this voucher can claim.
             Ok(NodeRpcResponse::ContractReceipt { message, .. })
                 if message.contains("stale PayChan voucher") =>
             {
-                (true, message)
+                (true, None, message)
             }
-            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => (false, message),
-            Ok(_) => (false, "unexpected reply from the node".to_owned()),
-            Err(e) => (false, format!("node unreachable: {e}")),
+            Ok(NodeRpcResponse::ContractReceipt { message, .. }) => (false, None, message),
+            Ok(_) => (false, None, "unexpected reply from the node".to_owned()),
+            Err(e) => (false, None, format!("node unreachable: {e}")),
         };
         let mut st = self.lock();
+        let mut record_line = None;
+        let mut paid = None;
+        if let Some(on_chain) = on_chain
+            && let Some(ch) = st.open_channels.get_mut(channel_id)
+        {
+            let now_settled = on_chain.min(v.cumulative_amount.bits());
+            let gained = now_settled.saturating_sub(ch.settled_bits);
+            if gained > 0 {
+                ch.settled_bits = now_settled;
+                record_line = Some(ch.to_line());
+                paid = Some(StreamIncome {
+                    channel_id: *channel_id,
+                    resource: ch.resource.clone(),
+                    amount: Amount::from_bits(gained),
+                    cumulative_bits: now_settled,
+                });
+            }
+        }
+        if let Some(paid) = &paid {
+            // On disk before it is queued, like the voucher was: income is not to be lost with
+            // the process either.
+            if let Some(dir) = &self.store_dir {
+                let line = format!("{} {}", paid.amount.bits(), paid.resource);
+                let _ = Self::write_file(&dir.join(paid.file_name()), &line);
+            }
+            if let (Some(path), Some(line)) = (self.channel_path(channel_id), &record_line) {
+                let _ = Self::write_file(&path, line);
+            }
+            if st.income.len() >= MAX_QUEUED_INCOME {
+                st.income.pop_front();
+            }
+            st.income.push_back(paid.clone());
+        }
         if done {
             // Only drop the voucher that was submitted: a newer one may have replaced it.
             if st.pending.get(channel_id) == Some(&v) {
@@ -1372,7 +1665,7 @@ impl StreamHub {
         }
         if let Some(e) = st.ended.iter().rev().find(|e| e.id == id) {
             return format!(
-                r#"{{"found":true,"state":"{}","reason":"{}","delivered_units":{},"paid_bits":{},"owed_bits":{},"settled":{},"settlement":"{}"}}"#,
+                r#"{{"found":true,"state":"{}","reason":"{}","delivered_units":{},"paid_bits":{},"owed_bits":{},"settled":{},"settlement":"{}","channel_expiry_unix":{},"deposit_returned":{}}}"#,
                 if e.attempted { "ended" } else { "settling" },
                 e.reason,
                 e.delivered_units,
@@ -1380,6 +1673,8 @@ impl StreamHub {
                 e.owed_bits,
                 e.settled,
                 json_escape(&e.settlement),
+                e.channel_expiry_unix,
+                e.deposit_returned,
             );
         }
         r#"{"found":false}"#.to_owned()
@@ -1556,6 +1851,7 @@ mod tests {
             terms: terms(),
             max_session_secs: 600,
             stall_timeout_secs: 1,
+            settle_margin_secs: SETTLE_MARGIN_SECS,
         }
     }
 
@@ -2025,6 +2321,71 @@ mod tests {
             hub.check_open(&open_request(&hub, 100, NOW + 3_600), NOW)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn channels_to_close_and_income_to_record_survive_a_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_gw_stream_channels_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dead_node = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let make = || {
+            StreamHub::new(
+                vec![resource()],
+                Address::from_bytes([0x22; 32]),
+                "xcr-devnet-local",
+                dead_node,
+                Some(dir.clone()),
+            )
+        };
+        let hub = make();
+        let channel_id = Hash32::from_bytes([0x51; 32]);
+        let channel = ChannelState {
+            channel_id,
+            payer_pubkey: xcr_sdk::pocket_keypair(&PAYER_SEED).public_key(),
+            base_bits: 40,
+            capacity_bits: 100,
+            expiry_unix: NOW + 100,
+        };
+        hub.remember_channel(&channel, "v1/tokens");
+        let paid = StreamIncome {
+            channel_id,
+            resource: "v1/tokens".to_owned(),
+            amount: Amount::from_bits(30),
+            cumulative_bits: 70,
+        };
+        std::fs::write(dir.join(paid.file_name()), "30 v1/tokens").unwrap();
+        drop(hub);
+
+        let hub = make();
+        assert_eq!(hub.channels_awaiting_expiry(), 1);
+        assert_eq!(
+            hub.lock().open_channels[&channel_id],
+            OpenChannel {
+                expiry_unix: NOW + 100,
+                settled_bits: 40,
+                resource: "v1/tokens".to_owned(),
+            }
+        );
+        // Income is handed over once, and then is gone from the disk too.
+        let mut got = Vec::new();
+        hub.drain_income(|p| got.push(p.clone()));
+        assert_eq!(got, vec![paid.clone()]);
+        hub.drain_income(|p| panic!("handed over twice: {p:?}"));
+        assert!(!dir.join(paid.file_name()).exists());
+        // A channel is left alone until it expires, and kept while the node can't be asked.
+        hub.housekeeping(NOW + 99);
+        hub.housekeeping(NOW + 100);
+        assert_eq!(hub.channels_awaiting_expiry(), 1);
+        drop(hub);
+        let hub = make();
+        assert_eq!(hub.channels_awaiting_expiry(), 1);
+        hub.drain_income(|p| panic!("handed over twice: {p:?}"));
+        hub.forget_channel(&channel_id, true);
+        assert_eq!(make().channels_awaiting_expiry(), 0);
     }
 
     #[test]

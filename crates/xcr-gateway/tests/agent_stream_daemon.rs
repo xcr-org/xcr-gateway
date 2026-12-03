@@ -189,6 +189,7 @@ fn resources(upstream: SocketAddr) -> Vec<StreamResource> {
         terms,
         max_session_secs: 120,
         stall_timeout_secs: 2,
+        settle_margin_secs: 300,
     };
     vec![
         res(
@@ -228,11 +229,19 @@ fn resources(upstream: SocketAddr) -> Vec<StreamResource> {
 }
 
 fn start_seller(shop: &Path, node: SocketAddr, upstream: SocketAddr) -> SocketAddr {
+    start_seller_of(shop, node, resources(upstream))
+}
+
+fn start_seller_of(
+    shop: &Path,
+    node: SocketAddr,
+    stream_resources: Vec<StreamResource>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
     let shop_path = shop.to_path_buf();
     let options = LiveGatewayOptions {
-        stream_resources: resources(upstream),
+        stream_resources,
         ..LiveGatewayOptions::default()
     };
     std::thread::spawn(move || {
@@ -499,6 +508,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         "xcr_stream_parse_challenge",
         "xcr_stream_open",
         "xcr_stream_voucher",
+        "xcr_stream_reclaim",
         "xcr_issue_stream_challenge",
     ] {
         assert!(tools.contains(tool), "{tool} missing from {tools}");
@@ -771,4 +781,155 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();
     assert!(raw.starts_with("HTTP/1.1 505"), "{raw}");
+}
+
+/// At `core-0.5.3` a channel closed before its expiry keeps the rest of the deposit in escrow.
+/// The seller's gateway closes it again once it has expired, so the payer gets the rest back
+/// without doing anything; the agent's budget and the seller's history then show what the
+/// stream actually cost.
+#[test]
+fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
+    xcr_cli::set_cli_network(DEVNET);
+    if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
+        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        return;
+    }
+    let dir = temp_dir("refund");
+    let d = spawn_daemon(
+        "the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires",
+        &dir,
+    );
+    let node = d.addr;
+    let shop = dir.join("shop.wallet");
+    let shop_seed = [0xC1; 32];
+    cli_init_wallet(&shop, shop_seed, node).unwrap();
+    let seller = seller_address(&shop_seed);
+    // A stream whose channels need only last 8 seconds, so the test can see one expire.
+    let short = StreamResource {
+        name: "v1/short".to_owned(),
+        upstream_url: format!("http://{}/lines", start_upstream()),
+        terms: StreamTerms {
+            unit: StreamUnit::Line,
+            price_pico_per_unit: 2_500_000,
+            voucher_interval_units: 4,
+            credit_units: 6,
+            max_units: 1_000,
+        },
+        max_session_secs: 6,
+        stall_timeout_secs: 2,
+        settle_margin_secs: 2,
+    };
+    let gw = start_seller_of(&shop, node, vec![short]);
+    let (mut agent, agent_addr) = funded_agent([0xC2; 32], node);
+    agent.stream_channel_extra_secs = 2;
+    let fee = MIN_BASE_FEE_BITS;
+    let seller_start = balance_of(seller, node).bits();
+    let agent_start = balance_of(agent_addr, node).bits();
+
+    // A. 50 lines for 125 bits, from a channel holding 1,000.
+    let paid = run_paid_stream(
+        &mut agent,
+        gw,
+        "v1/short",
+        Amount::from_bits(1_000),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(paid.signed_bits, 125);
+    assert!(paid.status.contains(r#""settled":true"#), "{}", paid.status);
+    assert!(
+        paid.status.contains(r#""deposit_returned":false"#),
+        "{}",
+        paid.status
+    );
+    // Settled, and the other 875 still in escrow: the node keeps it until the channel expires.
+    let (left, closed, settled) = channel_on_chain(paid.channel_id, node);
+    assert_eq!((left.bits(), closed, settled.bits()), (875, false, 125));
+    assert_eq!(
+        balance_of(agent_addr, node).bits(),
+        agent_start - 1_000 - fee
+    );
+
+    // B. A channel the buyer never pays from: opened, then closed without a voucher.
+    let challenge = fetch_challenge(gw, "v1/short").unwrap();
+    let open = agent
+        .open_stream_channel(&challenge, Amount::from_bits(300), now())
+        .unwrap();
+    let payee = Address::from_bytes(xcr_sdk::hex_decode_array::<32>(&challenge.payee).unwrap());
+    let idle_channel = open.channel_id(&payee);
+    let idle_session = open_session(gw, &open).unwrap();
+    let st = close(gw, &idle_session).unwrap();
+    assert!(st.contains("nothing to settle"), "{st}");
+    assert_eq!(
+        channel_on_chain(idle_channel, node),
+        (Amount::from_bits(300), false, Amount::ZERO)
+    );
+    assert_eq!(
+        balance_of(agent_addr, node).bits(),
+        agent_start - 1_300 - 2 * fee
+    );
+    // Both deposits are counted in the agent's budget, and nothing can be reclaimed yet.
+    assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
+    assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
+    assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
+
+    // The channels expire; the gateway closes them, and the payer did nothing.
+    let returned = |session: &str| {
+        status(gw, session)
+            .unwrap()
+            .contains(r#""deposit_returned":true"#)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !(returned(&paid.session) && returned(&idle_session)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "deposits were not returned: {} / {}",
+            status(gw, &paid.session).unwrap(),
+            status(gw, &idle_session).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(
+        channel_on_chain(paid.channel_id, node),
+        (Amount::ZERO, true, Amount::from_bits(125))
+    );
+    assert_eq!(
+        channel_on_chain(idle_channel, node),
+        (Amount::ZERO, true, Amount::ZERO)
+    );
+    // The payer is out what it paid and the two opening fees, and nothing else.
+    assert_eq!(
+        balance_of(agent_addr, node).bits(),
+        agent_start - 125 - 2 * fee
+    );
+    assert_eq!(balance_of(seller, node).bits(), seller_start + 125);
+
+    // The agent's budget follows: the unspent 875 + 300 come off today's spending.
+    assert_eq!(agent.reclaim_stream_deposits(now()).bits(), 875 + 300);
+    assert_eq!(agent.spent_today.bits(), 125 + 2 * fee);
+    assert!(agent.stream_channel(&paid.channel_id).is_none());
+    // Reclaiming again finds nothing more.
+    assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
+    assert_eq!(agent.spent_today.bits(), 125 + 2 * fee);
+
+    // The seller's history has the stream's income, once.
+    let history = xcr_sdk::EncryptedActivityLog::load(
+        &xcr_cli::sidecar_path_for_network(&shop, DEVNET, "history"),
+        &xcr_cli::cli_keys_seed(&shop_seed),
+    );
+    let income: Vec<_> = history
+        .entries()
+        .iter()
+        .filter(|e| e.memo == "stream v1/short")
+        .collect();
+    assert_eq!(income.len(), 1, "{:?}", history.entries());
+    assert_eq!(income[0].kind, "received");
+    assert_eq!(income[0].amount.bits(), 125);
+    // Nothing is left for the gateway to see to.
+    let store = xcr_cli::sidecar_path_for_network(&shop, DEVNET, "stream-vouchers");
+    let left: Vec<_> = fs::read_dir(&store)
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
 }

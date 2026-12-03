@@ -225,6 +225,7 @@ pub fn serve_live_wallet_gateway_with_options(
     )));
     crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
+    gw.record_stream_income();
     loop {
         let Ok((mut stream, peer_addr)) = listener.accept() else {
             continue;
@@ -242,6 +243,7 @@ pub fn serve_live_wallet_gateway_with_options(
             }
             crate::HttpReadOutcome::Request(s) => s,
         };
+        gw.record_stream_income();
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
