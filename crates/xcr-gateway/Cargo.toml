@@ -7,18 +7,18 @@ repository.workspace = true
 description = "Zero-dependency HTTP/JSON-RPC Merchant POS, Live Web Wallet, and Block Explorer Snapshotter for Credits (XCR)."
 
 [dependencies]
-xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-zk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-storage = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
-xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
+xcr-types = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-zk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-storage = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-net = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
+xcr-cli = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.2" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", tag = "core-0.5.3" }

@@ -1449,7 +1449,10 @@ impl LiveWalletGateway {
                 u.nonce,
                 signed.to_uri()
             ),
-            Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(e)),
+            Err(e) => format!(
+                r#"{{"ok":false,"error":"{}"}}"#,
+                json_escape(&e.to_string())
+            ),
         }
     }
 
