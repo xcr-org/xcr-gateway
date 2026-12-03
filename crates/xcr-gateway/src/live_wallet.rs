@@ -2158,8 +2158,14 @@ pub fn serve_live_wallet_gateway_full(
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-        let Some(req_text) = crate::read_http_request(&mut stream, 32_768) else {
-            continue;
+        let req_text = match crate::read_http_request(&mut stream, 32_768) {
+            crate::HttpReadOutcome::Empty => continue,
+            crate::HttpReadOutcome::Reject(status, why) => {
+                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+                write_http_response(&mut stream, status, "application/json", "", body.as_bytes());
+                continue;
+            }
+            crate::HttpReadOutcome::Request(s) => s,
         };
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();

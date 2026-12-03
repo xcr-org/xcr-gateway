@@ -179,7 +179,7 @@ contract CreditAtomicSwap {
         uint256 balAfter = _balanceOf(token, address(this));
         if (balAfter <= balBefore) revert InvalidParameters();
         uint256 actualReceived = balAfter - balBefore;
-        if (actualReceived == 0) revert InvalidParameters();
+        if (actualReceived < amount) revert InvalidParameters();
 
         escrows[escrowId].amount = actualReceived;
 
