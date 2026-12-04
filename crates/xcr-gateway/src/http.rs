@@ -569,6 +569,9 @@ pub(crate) fn check_csrf_request_allowed(raw_http: &str, expected_token: &str) -
 
 /// Largest request head (request line and headers) the gateway reads.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Most header lines a request may carry. Every access check scans the headers, so their number
+/// is bounded on its own as well as by [`MAX_HEAD_BYTES`]; browsers and proxies send a few dozen.
+pub(crate) const MAX_HEADER_LINES: usize = 100;
 /// How long a client has to send its whole request head, from the moment it connects.
 pub(crate) const HEADER_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a client has to send its whole request, body included, from the moment it connects.
@@ -667,6 +670,12 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead, Rejection> {
     let Some(lines) = head_lines(head) else {
         return Err((BAD, "request lines must end in CRLF"));
     };
+    if lines.len() > MAX_HEADER_LINES + 1 {
+        return Err((
+            "431 Request Header Fields Too Large",
+            "too many header lines",
+        ));
+    }
     let mut seen = [false; SINGLE_HEADERS.len()];
     let mut content_length = None;
     let mut wants_continue = false;
@@ -936,6 +945,22 @@ mod tests {
         assert!(matches!(
             probe("POST /rpc HTTP/1.1\r\nContent-Length: 50\r\n\r\ntruncated"),
             HttpReadOutcome::Reject("400 Bad Request", _)
+        ));
+        // So is a head of many small header lines, at the line limit.
+        let many = |n: usize| {
+            let mut req = String::from("GET / HTTP/1.1\r\n");
+            for i in 0..n {
+                req.push_str(&format!("X-H{i}: v\r\n"));
+            }
+            req + "\r\n"
+        };
+        assert!(matches!(
+            probe(&many(MAX_HEADER_LINES)),
+            HttpReadOutcome::Request(_)
+        ));
+        assert!(matches!(
+            probe(&many(MAX_HEADER_LINES + 1)),
+            HttpReadOutcome::Reject("431 Request Header Fields Too Large", _)
         ));
         // A head that never ends is cut off at the head limit, not read forever.
         assert!(matches!(
