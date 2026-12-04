@@ -205,6 +205,9 @@ impl LiveWalletGateway {
                 authenticated_root,
                 balance,
                 nonce,
+                daily_limit,
+                daily_spent,
+                current_day,
                 inclusion_proof_bytes,
             }) => {
                 let verified =
@@ -214,6 +217,9 @@ impl LiveWalletGateway {
                                 address: self.pocket_addr,
                                 balance,
                                 nonce,
+                                daily_limit,
+                                daily_spent,
+                                current_day,
                             },
                             &authenticated_root,
                         )

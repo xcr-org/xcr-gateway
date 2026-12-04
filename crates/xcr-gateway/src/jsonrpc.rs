@@ -120,6 +120,9 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     address,
                     balance,
                     nonce,
+                    daily_limit,
+                    daily_spent,
+                    current_day,
                     epoch,
                     authenticated_root,
                     inclusion_proof_bytes,
@@ -131,6 +134,9 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                                     address,
                                     balance,
                                     nonce,
+                                    daily_limit,
+                                    daily_spent,
+                                    current_day,
                                 },
                                 &authenticated_root,
                             )
@@ -284,17 +290,17 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     normalized_name,
                     owner,
                     stealth_uri,
-                    registered_epoch,
+                    owner_since_epoch,
                 }) => rpc_ok(
                     &id_val,
                     &format!(
-                        r#"{{"found":{},"handle":"@{}","owner_pocket":"{}","owner_hex":"{}","stealth_uri":"{}","registered_epoch":{}}}"#,
+                        r#"{{"found":{},"handle":"@{}","owner_pocket":"{}","owner_hex":"{}","stealth_uri":"{}","owner_since_epoch":{}}}"#,
                         found,
                         json_escape(&normalized_name),
                         owner.short_hex(),
                         Hash32(owner.0),
                         json_escape(&stealth_uri),
-                        registered_epoch
+                        owner_since_epoch
                     ),
                 ),
                 _ => rpc_err(&id_val, -32004, "handle resolution RPC failed"),
@@ -509,7 +515,10 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
                     | NodeRpcRequest::CreateHeldPayment { .. }
                     | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
                     | NodeRpcRequest::CreateDrop { .. }
-                    | NodeRpcRequest::ClaimOrReclaimDrop { .. }
+                    | NodeRpcRequest::ClaimDrop { .. }
+                    | NodeRpcRequest::ReclaimDrop { .. }
+                    | NodeRpcRequest::ReclaimPayChannel { .. }
+                    | NodeRpcRequest::ReleaseHandle { .. }
                     | NodeRpcRequest::BurnWithReceipt { .. }
                     | NodeRpcRequest::BindOrUseRestrictedKey { .. }
             );

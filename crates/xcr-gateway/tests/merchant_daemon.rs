@@ -48,7 +48,8 @@ use xcr_cli::merchant::{
     MerchantAction, MerchantCtx, MerchantView, check_reserves, run as run_merchant,
 };
 use xcr_cli::{
-    cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2, cli_shutdown_daemon,
+    WalletFile, cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2,
+    cli_shutdown_daemon,
 };
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
@@ -120,7 +121,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
-    match cli_get_balance(wallet, node).unwrap().1 {
+    match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::PocketInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
@@ -203,8 +204,8 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     let shop = dir.join("shop.wallet");
     let customer = dir.join("customer.wallet");
     let customer_seed = [0xD1; 32];
-    cli_init_wallet(&shop, [0xD2; 32], node).unwrap();
-    cli_init_wallet(&customer, customer_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop), [0xD2; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let shop_gw = start_gateway(&shop, node);
@@ -328,7 +329,8 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     let before_scan = balance(&customer, node);
     let mut found = None;
     for _ in 0..10 {
-        let (_, hits) = cli_scan_and_claim_stealth_v2(&customer, node, true).unwrap();
+        let (_, hits) =
+            cli_scan_and_claim_stealth_v2(&WalletFile::new(&customer), node, true).unwrap();
         if let Some(h) = hits.into_iter().find(|h| h.2) {
             found = Some(h);
             break;
@@ -394,8 +396,10 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
     let exchange = dir.join("exchange.wallet");
     let customer = dir.join("customer.wallet");
     let customer_seed = [0xE1; 32];
-    let (exchange_addr, _) = cli_init_wallet(&exchange, [0xE2; 32], node).unwrap();
-    let (customer_addr, _) = cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let (exchange_addr, _) =
+        cli_init_wallet(&WalletFile::new(&exchange), [0xE2; 32], node).unwrap();
+    let (customer_addr, _) =
+        cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let gw = start_gateway(&exchange, node).public;
@@ -509,10 +513,10 @@ fn reserves_report_is_checked_against_live_balances() {
     let node = d.addr;
     let exchange = dir.join("exchange.wallet");
     let exchange_seed = [0xF1; 32];
-    cli_init_wallet(&exchange, exchange_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&exchange), exchange_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let exchange_seed = xcr_cli::cli_keys_seed(&exchange_seed);
-    cli_init_wallet(&dir.join("other.wallet"), [0xF2; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(dir.join("other.wallet")), [0xF2; 32], node).unwrap();
     let gw = start_gateway(&exchange, node).public;
 
     // Nothing published yet.

@@ -51,7 +51,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::GatewayListeners;
 use xcr_gateway::http_exchange;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
@@ -130,7 +130,7 @@ fn start_gateway(wallet: &Path, node: SocketAddr, public: bool) -> SocketAddr {
 }
 
 fn balance_bits(wallet: &Path, node: SocketAddr) -> u64 {
-    match cli_get_balance(wallet, node).unwrap().1 {
+    match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::PocketInfo { balance, .. } => balance.bits(),
         other => panic!("{other:?}"),
     }
@@ -316,8 +316,8 @@ fn the_micropass_works_in_a_real_browser() {
     let node = d.addr;
     let shop_wallet = dir.join("shop.wallet");
     let visitor_wallet = dir.join("visitor.wallet");
-    cli_init_wallet(&shop_wallet, [0xD1; 32], node).unwrap();
-    cli_init_wallet(&visitor_wallet, [0xD2; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop_wallet), [0xD1; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(&visitor_wallet), [0xD2; 32], node).unwrap();
     let shop = start_gateway(&shop_wallet, node, true);
     let wallet = start_gateway(&visitor_wallet, node, false);
     // The visitor signs in to their own wallet through a local page that sends the browser to

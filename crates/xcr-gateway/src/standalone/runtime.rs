@@ -39,17 +39,15 @@ use std::io;
 use std::path::Path;
 
 use xcr_consensus::{
-    EpochLifecycleEngine, FastPathEngine, MAINNET_GENESIS_UNIX, VerifiableGenesisBeacon,
+    EpochLifecycleEngine, FastPathEngine, MAINNET_GENESIS_UNIX, NetworkProfile,
+    VerifiableGenesisBeacon,
 };
 use xcr_crypto::{Keypair, Scalar, SignatureScheme, domain_hash};
 use xcr_ponc::{ComputeShare, EpochShareDag, PoncVmConfig};
 use xcr_sdk::CreditWallet;
 use xcr_storage::{PersistentLedger, WalRecord};
 use xcr_types::{Address, Amount, EpochId, Hash32, MaturityMetrics, MonetaryPhase};
-use xcr_zk::{
-    AssociationTree, AuthenticatedStateTree, BlindedCommitment, BulletproofRange64, Iso20022Memo,
-    StateLeaf,
-};
+use xcr_zk::{AuthenticatedStateTree, BulletproofRange64, Iso20022Memo, StateLeaf};
 
 use super::GatewayRuntime;
 use crate::json_escape;
@@ -161,18 +159,15 @@ impl GatewayRuntime {
             wallet.pocket = stored.state.clone();
         }
 
-        let mut clean_tree = AssociationTree::new(4);
-        let clean_note = BlindedCommitment::commit(earned_pocket, &[0x73; 32]);
-        clean_tree.set_clean_leaf(0, clean_note);
-
         Ok(Self {
             ledger,
             lifecycle,
             validators,
             wallet,
             merchant,
-            clean_tree,
-            clean_note,
+            // The chain this process runs is a local development chain: its signatures are
+            // made for, and checked against, the local devnet's domain.
+            chain: NetworkProfile::LocalDevnet.chain_domain(),
         })
     }
 
@@ -240,14 +235,7 @@ impl GatewayRuntime {
             return Ok(r#"{"accepted":false,"error":"Bulletproof self-check failed"}"#.to_owned());
         }
 
-        // 2. Attach optional Edge ZK Proof of Innocence + Encrypted ISO-20022 Commercial Memo:
-        let clean_root = self.clean_tree.root();
-        let path = self.clean_tree.inclusion_path(0).unwrap();
-        let witness = if regulated {
-            Some((self.clean_note, path, clean_root, invoice.as_bytes()))
-        } else {
-            None
-        };
+        // 2. Attach the optional encrypted ISO-20022 commercial memo:
         let memo = if regulated {
             Some(Iso20022Memo {
                 message_id: format!("PACS-{}", self.wallet.pocket.nonce + 1),
@@ -262,10 +250,10 @@ impl GatewayRuntime {
 
         // Sync WOTS+ leaf index with current pocket nonce:
         let prepared = self.wallet.build_fast_payment(
+            &self.chain,
             &self.merchant.stealth_meta_address(),
             amount,
             fee,
-            witness,
             memo,
         );
 
@@ -274,7 +262,7 @@ impl GatewayRuntime {
             .active_committee
             .clone()
             .expect("active committee exists");
-        let mut engine = FastPathEngine::new(committee);
+        let mut engine = FastPathEngine::new(committee, self.chain);
         engine.register_pocket(self.wallet.pocket_public_key(), self.wallet.pocket.clone());
 
         match engine.execute_1rtt_transfer(&prepared.transaction, &mut self.validators, 1) {
@@ -284,15 +272,6 @@ impl GatewayRuntime {
                     .unwrap()
                     .clone();
                 self.wallet.pocket = updated.clone();
-
-                let zk_verified = if regulated {
-                    prepared
-                        .innocence_proof
-                        .as_ref()
-                        .is_some_and(|p| p.verify(&clean_root, invoice.as_bytes()))
-                } else {
-                    false
-                };
 
                 self.ledger.append(WalRecord::RecordFastFinality {
                     tx_id: prepared.transaction.id,
@@ -305,18 +284,18 @@ impl GatewayRuntime {
                     stealth_amount: amount,
                     fee_worker: cert.fee_split.worker_reward,
                     fee_burned: cert.fee_split.burned,
-                    nullifier: prepared.innocence_proof.map(|p| p.nullifier),
+                    nullifier: None,
+                    epoch: self.lifecycle.current_epoch,
                 })?;
 
                 Ok(format!(
-                    r#"{{"accepted":true,"tx_id":"{}","estimated_latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","zk_verified":{},"decrypted_invoice":"{}","state_root":"{}"}}"#,
+                    r#"{{"accepted":true,"tx_id":"{}","estimated_latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","decrypted_invoice":"{}","state_root":"{}"}}"#,
                     prepared.transaction.id,
                     cert.estimated_latency_ms,
                     bp_wire.len(),
                     cert.fee_split.worker_reward,
                     cert.fee_split.endurance_deposit,
                     cert.fee_split.burned,
-                    zk_verified,
                     json_escape(invoice),
                     self.ledger.state_merkle_root()
                 ))
@@ -421,11 +400,7 @@ impl GatewayRuntime {
             .ledger
             .pockets
             .iter()
-            .map(|(&address, sp)| StateLeaf {
-                address,
-                balance: sp.state.balance,
-                nonce: sp.state.nonce,
-            })
+            .map(|(&address, sp)| StateLeaf::of_pocket(address, &sp.state))
             .collect();
         let tree = AuthenticatedStateTree::build(leaves);
         let root = tree.root();

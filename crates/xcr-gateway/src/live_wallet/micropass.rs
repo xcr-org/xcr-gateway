@@ -241,7 +241,7 @@ impl LiveWalletGateway {
         {
             return refused("The wallet couldn't record this payment, so it didn't pay.");
         }
-        let receipt = self.handle_pay(req.amount, &req.challenge_id, &req.recipient, false);
+        let receipt = self.handle_pay(req.amount, &req.challenge_id, &req.recipient);
         if !receipt.contains(r#""accepted":true"#) {
             notebook.spends.pop();
             let _ = notebook.save(&self.sidecar_path("notebook"), &seed);

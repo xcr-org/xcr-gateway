@@ -244,6 +244,7 @@ impl LiveWalletGateway {
         let salt = xcr_crypto::os_random_16();
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let (sender, sender_pubkey, escrow_id, sig65) = sign_htlc_lock(
+            &seed.chain_domain(),
             seed.as_bytes(),
             &recipient,
             amount,
@@ -253,6 +254,7 @@ impl LiveWalletGateway {
             salt,
         );
         if let Ok(offer) = AtomicSwapOffer::sign_new(
+            &seed.chain_domain(),
             seed.as_bytes(),
             amount,
             asset,
@@ -320,6 +322,7 @@ impl LiveWalletGateway {
             .unwrap_or(0);
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
         let (payer, payer_pubkey, channel_id, sig65) = sign_paychan_open(
+            &seed.chain_domain(),
             seed.as_bytes(),
             &payee,
             deposit,
@@ -359,7 +362,12 @@ impl LiveWalletGateway {
         let Some(raw) = decode_hex32_gw(cid_hex.trim()) else {
             return r#"{"ok":false,"error":"Invalid 64-hex channel_id"}"#.to_owned();
         };
-        let v = PayChanVoucher::sign_tick(seed.as_bytes(), Hash32::from_bytes(raw), cumulative);
+        let v = PayChanVoucher::sign_tick(
+            &seed.chain_domain(),
+            seed.as_bytes(),
+            Hash32::from_bytes(raw),
+            cumulative,
+        );
         format!(r#"{{"ok":true,"voucher":"{}"}}"#, v.to_uri())
     }
 
@@ -403,7 +411,14 @@ impl LiveWalletGateway {
             .map(|d| d.as_secs())
             .unwrap_or(0)
             .saturating_add(86_400);
-        match DigitalCheck::issue(seed.as_bytes(), payee, max_amount, exp, salt) {
+        match DigitalCheck::issue(
+            &seed.chain_domain(),
+            seed.as_bytes(),
+            payee,
+            max_amount,
+            exp,
+            salt,
+        ) {
             Ok(chk) => format!(
                 r#"{{"ok":true,"check_id":"{}","uri":"{}"}}"#,
                 chk.check_id,
@@ -422,14 +437,15 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
-        let Some(chk) = DigitalCheck::from_uri(uri) else {
+        let Some(chk) = DigitalCheck::from_uri(&seed.chain_domain(), uri) else {
             return r#"{"ok":false,"error":"Invalid xcrcheck1_ URI"}"#.to_owned();
         };
         let (actor_pubkey, actor_sig65, send_amt) = if cancel {
-            let (_, pk, sig) = sign_check_cancel(seed.as_bytes(), &chk.check_id);
+            let (_, pk, sig) =
+                sign_check_cancel(&seed.chain_domain(), seed.as_bytes(), &chk.check_id);
             (pk, sig, Amount::ZERO)
         } else {
-            match sign_check_cash(seed.as_bytes(), &chk, actual) {
+            match sign_check_cash(&seed.chain_domain(), seed.as_bytes(), &chk, actual) {
                 Ok((pk, sig)) => (pk, sig, actual),
                 Err(e) => return format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(e)),
             }
@@ -467,7 +483,14 @@ impl LiveWalletGateway {
             .map(|d| d.as_secs())
             .unwrap_or(0)
             .saturating_add(7_200);
-        match LimitedKeyGrant::issue(seed.as_bytes(), max_spend, None, exp, ent) {
+        match LimitedKeyGrant::issue(
+            &seed.chain_domain(),
+            seed.as_bytes(),
+            max_spend,
+            None,
+            exp,
+            ent,
+        ) {
             Ok(g) => format!(
                 r#"{{"ok":true,"session_id":"{}","uri":"{}"}}"#,
                 g.session_id,
@@ -486,7 +509,15 @@ impl LiveWalletGateway {
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&ent[..16]);
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
-        let Ok(mint) = TokenIssue::sign_new(seed.as_bytes(), ticker, supply, 0, fee, salt) else {
+        let Ok(mint) = TokenIssue::sign_new(
+            &seed.chain_domain(),
+            seed.as_bytes(),
+            ticker,
+            supply,
+            0,
+            fee,
+            salt,
+        ) else {
             return r#"{"ok":false,"error":"Invalid ticker or supply"}"#.to_owned();
         };
         match rpc_call(

@@ -117,7 +117,7 @@ impl LiveWalletGateway {
         let mut paid_count = 0usize;
         for m in book.due_mandates(now_unix) {
             let memo = format!("SUB#{}: {}", m.id, m.label);
-            let res = self.handle_pay(m.amount, &memo, &m.recipient, false);
+            let res = self.handle_pay(m.amount, &memo, &m.recipient);
             if res.contains(r#""accepted":true"#) {
                 book.mark_cycle_paid(m.id, now_unix);
                 paid_count += 1;

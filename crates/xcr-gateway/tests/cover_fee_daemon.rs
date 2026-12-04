@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use xcr_cli::payments::{PaymentsAction, PaymentsCtx, PaymentsView, run};
-use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::webhook::CheckoutIntent;
@@ -136,7 +136,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
-    match cli_get_balance(wallet, node).unwrap().1 {
+    match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::PocketInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
@@ -166,11 +166,12 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     let shop = dir.join("shop.wallet");
     let customer = dir.join("customer.wallet");
     let customer_seed = [0xC5; 32];
-    let (shop_addr, _) = cli_init_wallet(&shop, [0x5C; 32], node).unwrap();
-    cli_init_wallet(&customer, customer_seed, node).unwrap();
+    let (shop_addr, _) = cli_init_wallet(&WalletFile::new(&shop), [0x5C; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
-    let (other_addr, _) = cli_init_wallet(&dir.join("other.wallet"), [0x07; 32], node).unwrap();
+    let (other_addr, _) =
+        cli_init_wallet(&WalletFile::new(dir.join("other.wallet")), [0x07; 32], node).unwrap();
 
     // Customers reach the shop on its public listener.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -323,8 +324,8 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     let shop = dir.join("shop.wallet");
     let customer = dir.join("customer.wallet");
     let customer_seed = [0xC6; 32];
-    cli_init_wallet(&shop, [0x5E; 32], node).unwrap();
-    cli_init_wallet(&customer, customer_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop), [0x5E; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(&customer), customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     // Customers reach the shop on its public listener.

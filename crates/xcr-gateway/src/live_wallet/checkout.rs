@@ -250,8 +250,9 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return fail("The shop's wallet is locked. Ask the shop to unlock it.");
         };
+        let chain = seed.chain_domain();
         let seed = *seed.as_bytes();
-        let Some(req) = xcr_sdk::checkout::FeeCoverRequest::from_code(code) else {
+        let Some(req) = xcr_sdk::checkout::FeeCoverRequest::from_code(&chain, code) else {
             return fail("That isn't a covered-fee request.");
         };
         if req.recipient != self.pocket_addr {
@@ -280,7 +281,7 @@ impl LiveWalletGateway {
                     r#"{{"accepted":true,"message":"{}","amount":"{}","tx":"{}"}}"#,
                     json_escape(&msg),
                     req.amount.format_symbolic(),
-                    req.spend_id()
+                    req.spend_id(&chain)
                 )
             }
             Err(e) => fail(&e),

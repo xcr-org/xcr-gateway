@@ -49,7 +49,6 @@ use xcr_sdk::{
 };
 use xcr_storage::PersistentLedger;
 use xcr_types::{Address, Amount};
-use xcr_zk::{AssociationTree, BlindedCommitment};
 
 use crate::BACKUP_NEEDS_POST;
 use crate::http::{
@@ -66,8 +65,8 @@ struct GatewayRuntime {
     validators: Vec<(Address, Keypair)>,
     wallet: CreditWallet,
     merchant: CreditWallet,
-    clean_tree: AssociationTree,
-    clean_note: BlindedCommitment,
+    /// The network every signature in this process is made for.
+    chain: xcr_types::ChainDomain,
 }
 
 /// Starts the zero-dependency HTTP/1.1 Consumer Wallet & Merchant POS server on `listeners`
@@ -402,7 +401,7 @@ mod tests {
         assert!(pay_json.contains(r#""bulletproof_bytes":672"#));
         assert!(pay_json.contains(r#""fee_endurance":"0.000075 XCR""#));
         assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
-        assert!(pay_json.contains(r#""zk_verified":true"#));
+        assert!(pay_json.contains(r#""decrypted_invoice":"CAFE-ZRH-99""#));
 
         let (_, vq_json) = op("POST", "/api/vault/queue?credits=200");
         assert!(vq_json.contains(r#""queued":true"#));

@@ -53,7 +53,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use std::{env, fs, thread};
 
-use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::GatewayListeners;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
 use xcr_net::NodeRpcResponse;
@@ -752,7 +752,7 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 }
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
-    match cli_get_balance(wallet, node).unwrap().1 {
+    match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::PocketInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
@@ -773,8 +773,9 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     let node = d.addr;
     let shop_wallet = dir.join("shop.wallet");
     let visitor_wallet = dir.join("visitor.wallet");
-    cli_init_wallet(&shop_wallet, [0xC1; 32], node).unwrap();
-    let (visitor_pocket, _) = cli_init_wallet(&visitor_wallet, [0xC2; 32], node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop_wallet), [0xC1; 32], node).unwrap();
+    let (visitor_pocket, _) =
+        cli_init_wallet(&WalletFile::new(&visitor_wallet), [0xC2; 32], node).unwrap();
     let shop = start_shop_gateway(&shop_wallet, node);
     let wallet = start_gateway(&visitor_wallet, node);
     let fee = 500u64; // the wallet's fee for a private payment
