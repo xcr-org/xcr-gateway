@@ -41,6 +41,7 @@ pub mod jsonrpc;
 pub mod live_wallet;
 pub mod merchant;
 pub mod micropass;
+pub mod operator;
 pub mod relay;
 mod server;
 mod standalone;
@@ -53,7 +54,7 @@ pub(crate) use http::{
     write_http_response,
 };
 pub use server::GatewayListeners;
-pub use standalone::serve_gateway;
+pub use standalone::{serve_gateway, serve_gateway_with_token};
 
 /// `GET /api/backup` used to answer with the recovery words; now it only says how to ask.
 pub(crate) const BACKUP_NEEDS_POST: &str = r#"{"error":"Recovery words are shown only to the wallet page, with POST /api/backup (and the wallet password, if it has one)."}"#;

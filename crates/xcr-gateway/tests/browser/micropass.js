@@ -7,6 +7,7 @@
 //
 //   XCR_SHOP     the shop's gateway (serves /embed/xcr-micropass.js, issues and checks the 402)
 //   XCR_WALLET   the visitor's wallet gateway (serves /micropass and the wallet page)
+//   XCR_WALLET_LAUNCHER  the local page `--open` opens to sign the browser in to that wallet
 //   XCR_SITES    four site origins, comma-separated: each serves `/` (a page with the button),
 //                `/hostile` (an empty page to attack from) and `POST /verify`
 //   XCR_SUMMARY  where to write {"payments","paid_bits"} for the harness to check the balance
@@ -27,6 +28,7 @@ function env(name) {
 
 const SHOP = env('XCR_SHOP');
 const WALLET = env('XCR_WALLET');
+const WALLET_LAUNCHER = env('XCR_WALLET_LAUNCHER');
 const [NEWS, BLOG, MAG, HOSTILE] = env('XCR_SITES').split(',');
 const BITS_PER_XCR = 1_000_000;
 
@@ -164,6 +166,20 @@ async function main() {
   context.on('weberror', (e) => problems.push(`page error: ${e.error()}`));
 
   try {
+    // ------------------------------------------------------------------------------------
+    section('0. The visitor signs in to their own wallet, as --open does it');
+    {
+      const login = await context.newPage();
+      await login.goto('file://' + WALLET_LAUNCHER);
+      await login.waitForURL(WALLET + '/', { timeout: 20_000 });
+      assert.ok(!login.url().includes('#'), 'the token is out of the address bar');
+      const cookies = await context.cookies(WALLET);
+      assert.equal(cookies.length, 1);
+      assert.ok(cookies[0].httpOnly && cookies[0].sameSite === 'Strict', JSON.stringify(cookies));
+      await login.close();
+      checks += 1;
+    }
+
     // ------------------------------------------------------------------------------------
     section('1. A site with no budget: the wallet asks, the visitor pays, the shop gets the proof');
     const news = await context.newPage();

@@ -19,12 +19,17 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
 use std::{env, fs, thread};
 
 use xcr_gateway::GatewayListeners;
 use xcr_gateway::live_wallet::{
     serve_live_wallet_gateway, serve_live_wallet_gateway_with_password,
 };
+use xcr_gateway::operator::{OperatorToken, token_path_for_wallet};
+
+const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 
 struct Reply {
     code: u16,
@@ -83,6 +88,7 @@ fn start(tag: &str, password: Option<&'static str>) -> (SocketAddr, PathBuf) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let dir = start_on(tag, password, GatewayListeners::wallet_only(listener));
+    register(addr, &dir);
     (addr, dir)
 }
 
@@ -93,7 +99,85 @@ fn start_shop(tag: &str) -> (SocketAddr, SocketAddr, PathBuf) {
     let wallet = TcpListener::bind("127.0.0.1:0").unwrap();
     let (public_addr, wallet_addr) = (public.local_addr().unwrap(), wallet.local_addr().unwrap());
     let dir = start_on(tag, None, GatewayListeners::both(public, wallet));
+    register(wallet_addr, &dir);
     (public_addr, wallet_addr, dir)
+}
+
+/// The operator token file of each wallet listener started here, and its session cookie once
+/// logged in.
+static OPERATORS: Mutex<Vec<(SocketAddr, PathBuf, Option<String>)>> = Mutex::new(Vec::new());
+
+fn register(wallet: SocketAddr, dir: &std::path::Path) {
+    let path = token_path_for_wallet(&dir.join("shop.wallet"), DEVNET);
+    OPERATORS.lock().unwrap().push((wallet, path, None));
+}
+
+/// The operator token of the wallet listener at `addr`, as the gateway wrote it at startup.
+fn operator_token(addr: SocketAddr) -> String {
+    let path = OPERATORS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, ..)| *a == addr)
+        .map(|(_, p, _)| p.clone())
+        .expect("not a wallet listener started by this test");
+    for _ in 0..400 {
+        if let Ok(t) = OperatorToken::read(&path) {
+            return t.as_str().to_owned();
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("no operator token at {}", path.display());
+}
+
+/// What a program the operator runs sends: the token as a bearer token.
+fn as_operator(addr: SocketAddr) -> String {
+    format!(
+        "{}Authorization: Bearer {}\r\n",
+        host(addr),
+        operator_token(addr)
+    )
+}
+
+/// The `Cookie:` line of the operator's browser session on the wallet listener at `addr`
+/// (logging in the first time), or nothing for an address that is not a wallet listener.
+fn session_cookie(addr: SocketAddr) -> String {
+    let known = OPERATORS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, ..)| *a == addr)
+        .map(|(_, _, c)| c.clone());
+    match known {
+        None => String::new(),
+        Some(Some(cookie)) => cookie,
+        Some(None) => {
+            let r = send(
+                addr,
+                "POST",
+                "/api/login",
+                &format!(
+                    "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n",
+                    host(addr),
+                    operator_token(addr)
+                ),
+                "",
+            );
+            assert_eq!(r.code, 200, "{}", r.body);
+            let set = r
+                .head
+                .lines()
+                .find_map(|l| l.strip_prefix("Set-Cookie: "))
+                .expect("login sets a cookie");
+            let cookie = format!("Cookie: {}\r\n", set.split(';').next().unwrap());
+            for entry in OPERATORS.lock().unwrap().iter_mut() {
+                if entry.0 == addr {
+                    entry.2 = Some(cookie.clone());
+                }
+            }
+            cookie
+        }
+    }
 }
 
 fn start_on(tag: &str, password: Option<&'static str>, listeners: GatewayListeners) -> PathBuf {
@@ -127,7 +211,7 @@ fn stop(addr: SocketAddr, dir: PathBuf) {
         addr,
         "POST",
         "/api/shutdown",
-        &format!("{}X-XCR-CSRF: {tok}\r\n", host(addr)),
+        &format!("{}X-XCR-CSRF: {tok}\r\n", from_wallet_page(addr)),
         "",
     );
     assert_eq!(r.code, 200, "{}", r.body);
@@ -146,16 +230,17 @@ fn from_other_site(addr: SocketAddr) -> String {
     )
 }
 
-/// What the wallet page itself sends.
+/// What the wallet page itself sends, in the operator's logged-in browser.
 fn from_wallet_page(addr: SocketAddr) -> String {
     format!(
-        "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n",
-        host(addr)
+        "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n{}",
+        host(addr),
+        session_cookie(addr)
     )
 }
 
 fn session_token(addr: SocketAddr) -> String {
-    let page = send(addr, "GET", "/", &host(addr), "");
+    let page = send(addr, "GET", "/", &from_wallet_page(addr), "");
     assert_eq!(page.code, 200);
     let start = page.body.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
     page.body[start..start + 32].to_owned()
@@ -270,7 +355,10 @@ fn dns_rebinding_pages_are_refused() {
             addr,
             "GET",
             "/api/contacts",
-            &format!("Host: {h}\r\nSec-Fetch-Site: none\r\n"),
+            &format!(
+                "Host: {h}\r\nSec-Fetch-Site: none\r\nAuthorization: Bearer {}\r\n",
+                operator_token(addr)
+            ),
             "",
         );
         assert_eq!(r.code, 200, "{h}: {}", r.body);
@@ -283,7 +371,7 @@ fn dns_rebinding_pages_are_refused() {
 fn the_wallet_page_and_programs_still_work() {
     let (addr, dir) = start("same_origin", None);
     for path in ["/", "/api/history", "/api/contacts", "/api/subs"] {
-        for headers in [from_wallet_page(addr), host(addr)] {
+        for headers in [from_wallet_page(addr), as_operator(addr)] {
             let r = send(addr, "GET", path, &headers, "");
             assert_eq!(r.code, 200, "{path}: {}", r.body);
             assert!(!r.cors(), "{path}: wallet answers carry no CORS header");
@@ -293,10 +381,131 @@ fn the_wallet_page_and_programs_still_work() {
         addr,
         "GET",
         "/",
-        &format!("{}Sec-Fetch-Site: none\r\n", host(addr)),
+        &format!(
+            "{}Sec-Fetch-Site: none\r\n{}",
+            host(addr),
+            session_cookie(addr)
+        ),
         "",
     );
     assert_eq!(typed.code, 200);
+    stop(addr, dir);
+}
+
+/// Another program on this computer (local malware, or a forged request from some other local
+/// service) sends what the owner's own scripts would: loopback `Host`, no `Origin`. Without the
+/// operator token it gets nothing of the wallet: not the page, not its CSRF token, not a
+/// read-only route.
+#[test]
+fn only_the_operator_gets_the_wallet_page_or_its_token() {
+    let (addr, dir) = start("operator", None);
+    let token = operator_token(addr);
+
+    // The token file is the operator's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = token_path_for_wallet(&dir.join("shop.wallet"), DEVNET);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+
+    let wrong = format!("{}Authorization: Bearer {}\r\n", host(addr), "0".repeat(64));
+    let cookie_from_elsewhere = format!(
+        "{}Cookie: xcr_wallet_{}={token}\r\n",
+        host(addr),
+        addr.port()
+    );
+    for headers in [
+        host(addr),
+        format!("{}Sec-Fetch-Site: none\r\n", host(addr)),
+        wrong.clone(),
+        cookie_from_elsewhere,
+    ] {
+        for path in WALLET_GETS.into_iter().chain([
+            "/api/receipts",
+            "/api/micropass/sites",
+            "/api/receipt-key",
+        ]) {
+            let r = send(addr, "GET", path, &headers, "");
+            assert_eq!(r.code, 401, "{path} with {headers:?}: {}", r.body);
+            assert!(
+                !r.body.contains("const CSRF"),
+                "{path}: the page's token leaked"
+            );
+        }
+        for path in ["/api/wallet/lock", "/api/shutdown", "/rpc", "/mcp"] {
+            let r = send(addr, "POST", path, &headers, "{}");
+            assert_eq!(r.code, 401, "{path} with {headers:?}: {}", r.body);
+        }
+    }
+
+    // A wrong token cannot log in.
+    let r = send(
+        addr,
+        "POST",
+        "/api/login",
+        &format!(
+            "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n",
+            host(addr),
+            "1".repeat(64)
+        ),
+        "",
+    );
+    assert_eq!(r.code, 401, "{}", r.body);
+    assert!(!r.head.contains("Set-Cookie"));
+
+    // The login page is served (also when opened from the local launcher file, which browsers
+    // count as another site) and holds no secret; another site still cannot fetch or frame it.
+    let opened = format!(
+        "{}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n",
+        host(addr)
+    );
+    let login = send(addr, "GET", "/login", &opened, "");
+    assert_eq!(login.code, 200, "{}", login.body);
+    assert!(!login.body.contains(&token) && !login.body.contains("const CSRF"));
+    assert!(
+        login.head.contains("frame-ancestors 'none'"),
+        "{}",
+        login.head
+    );
+    let fetched = send(addr, "GET", "/login", &from_other_site(addr), "");
+    assert_eq!(fetched.code, 403);
+
+    // The token, by a program; the session cookie the right token buys, by the browser.
+    let page = send(addr, "GET", "/", &as_operator(addr), "");
+    assert_eq!(page.code, 200);
+    assert!(page.body.contains("const CSRF"));
+    let r = send(
+        addr,
+        "POST",
+        "/api/login",
+        &format!(
+            "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\n",
+            host(addr)
+        ),
+        "",
+    );
+    assert_eq!(r.code, 200, "{}", r.body);
+    let set_cookie = r
+        .head
+        .lines()
+        .find(|l| l.starts_with("Set-Cookie: "))
+        .unwrap();
+    assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+    assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
+    assert!(!set_cookie.contains(&token), "the cookie is not the token");
+    let page = send(addr, "GET", "/", &from_wallet_page(addr), "");
+    assert_eq!(page.code, 200);
+    assert!(page.body.contains("const CSRF"));
+    let r = send(addr, "GET", "/api/state", &from_wallet_page(addr), "");
+    assert_eq!(r.code, 200, "{}", r.body);
+
+    // A program with the token needs no CSRF token; a wrong token is refused for that too.
+    let r = send(addr, "POST", "/api/wallet/lock", &wrong, "");
+    assert_eq!(r.code, 401, "{}", r.body);
+    let r = send(addr, "POST", "/api/wallet/lock", &as_operator(addr), "");
+    assert_eq!(r.code, 200, "{}", r.body);
     stop(addr, dir);
 }
 
@@ -411,7 +620,7 @@ fn a_reverse_proxy_in_front_of_the_public_listener_cannot_reach_the_wallet() {
             wallet,
             "GET",
             path,
-            &format!("{}X-XCR-CSRF: {token}\r\n", host(wallet)),
+            &format!("{}X-XCR-CSRF: {token}\r\n", as_operator(wallet)),
             "",
         );
         assert_eq!(r.code, 200, "{path}: {}", r.body);
@@ -503,8 +712,8 @@ fn other_sites_get_nothing_from_a_personal_wallet_not_even_a_shop_endpoint() {
         let r = send(addr, "GET", path, &from_other_site(addr), "");
         assert_eq!(r.code, 403, "{path}: {}", r.body);
         assert!(!r.cors(), "{path}");
-        // The wallet page itself, and a program on this computer, still use them.
-        for headers in [from_wallet_page(addr), host(addr)] {
+        // The wallet page itself, and the operator's programs, still use them.
+        for headers in [from_wallet_page(addr), as_operator(addr)] {
             let r = send(addr, "GET", path, &headers, "");
             assert_eq!(r.code, 200, "{path}: {}", r.body);
             assert!(
@@ -525,9 +734,12 @@ fn recovery_words_need_the_wallet_page() {
     assert_eq!(get.code, 405);
     assert!(!get.body.contains("words\":"), "{}", get.body);
 
-    // A program without the page's token, and a wrong token.
+    // Another program, the operator's own program without the page's token, and a wrong token.
     let r = send(addr, "POST", "/api/backup", &host(addr), "");
+    assert_eq!(r.code, 401, "{}", r.body);
+    let r = send(addr, "POST", "/api/backup", &as_operator(addr), "");
     assert_eq!(r.code, 403, "{}", r.body);
+    assert!(!r.body.contains("words\":"), "{}", r.body);
     let r = send(
         addr,
         "POST",
@@ -615,6 +827,13 @@ fn curl_style_posts_without_origin_require_csrf_and_public_ip_hosts_are_refused(
     ] {
         let r = send(addr, "POST", path, &host(addr), "");
         assert_eq!(
+            r.code, 401,
+            "{path} without the operator token should be 401: {}",
+            r.body
+        );
+        // The operator's browser session alone is not enough either: the page's token is needed.
+        let r = send(addr, "POST", path, &from_wallet_page(addr), "");
+        assert_eq!(
             r.code, 403,
             "{path} without CSRF token should be 403: {}",
             r.body
@@ -639,7 +858,7 @@ fn curl_style_posts_without_origin_require_csrf_and_public_ip_hosts_are_refused(
         addr,
         "POST",
         "/api/vault/queue?credits=50",
-        &format!("{}X-XCR-CSRF: {token}\r\n", host(addr)),
+        &format!("{}X-XCR-CSRF: {token}\r\n", from_wallet_page(addr)),
         "",
     );
     assert_eq!(vq.code, 200);

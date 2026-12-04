@@ -115,12 +115,13 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
     let (other_addr, _) = cli_init_wallet(&dir.join("other.wallet"), [0x07; 32], node).unwrap();
 
+    // Customers reach the shop on its public listener.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
     let shop_path = shop.clone();
     std::thread::spawn(move || {
         let _ = serve_live_wallet_gateway(
-            xcr_gateway::GatewayListeners::wallet_only(listener),
+            xcr_gateway::GatewayListeners::public_only(listener),
             &shop_path,
             node,
             "practice".into(),
@@ -219,12 +220,13 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     cli_init_wallet(&customer, customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
+    // Customers reach the shop on its public listener.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
     let shop_path = shop.clone();
     std::thread::spawn(move || {
         let _ = serve_live_wallet_gateway(
-            xcr_gateway::GatewayListeners::wallet_only(listener),
+            xcr_gateway::GatewayListeners::public_only(listener),
             &shop_path,
             node,
             "practice".into(),

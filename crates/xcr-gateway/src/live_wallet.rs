@@ -94,6 +94,9 @@ pub struct LiveGatewayOptions {
     pub webhook_secret: String,
     /// Metered streams to sell (`crate::agent_stream`), each under its own name.
     pub stream_resources: Vec<crate::agent_stream::StreamResource>,
+    /// The token that admits the operator to the wallet listener (`crate::operator`). `None`
+    /// issues a new one, written to [`crate::operator::token_path_for_wallet`].
+    pub operator_token: Option<crate::operator::OperatorToken>,
 }
 
 /// Serves the Browser Wallet & Merchant POS Terminal connected to a live UDP `xcr-node` on
@@ -166,6 +169,7 @@ pub fn serve_live_wallet_gateway_full(
             webhook_url,
             webhook_secret,
             stream_resources: Vec::new(),
+            operator_token: None,
         },
     )
 }
@@ -190,6 +194,7 @@ pub fn serve_live_wallet_gateway_with_options(
         webhook_url,
         webhook_secret,
         stream_resources,
+        operator_token,
     } = options;
     if webhook_url.is_some() {
         crate::webhook::check_webhook_secret(&webhook_secret)
@@ -227,7 +232,13 @@ pub fn serve_live_wallet_gateway_with_options(
     crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
     gw.record_stream_income();
+    let wallet_addr = listeners.wallet_addr();
     let intake = Intake::start_gateway(listeners, 32_768)?;
+    let mut gate = crate::operator::gate_for(
+        wallet_addr,
+        operator_token,
+        &crate::operator::token_path_for_wallet(wallet_path, network),
+    )?;
     loop {
         let Incoming {
             request: req_text,
@@ -257,6 +268,18 @@ pub fn serve_live_wallet_gateway_with_options(
                 continue;
             }
         };
+        // On the wallet listener, only the operator (`crate::operator`).
+        let Some(operator_bearer) = crate::operator::admit_operator(
+            &mut gate,
+            surface,
+            method,
+            path,
+            &req_text,
+            &mut conn,
+            http_guard::response_headers(surface, kind),
+        ) else {
+            continue;
+        };
         let mut extra_hdrs = Cow::Borrowed(http_guard::response_headers(surface, kind));
         // Relaying signed payments spends nothing of this gateway's, so anyone may post: the
         // relay routes are public endpoints (`http_guard::endpoint`), passed by the check above.
@@ -272,7 +295,9 @@ pub fn serve_live_wallet_gateway_with_options(
         // `/rpc` is for programs as well as the wallet page (stateless read + raw signed tx), and
         // `Endpoint::Shop` `POST` routes (`/api/cover-fee`, `/api/receipt`) are customer-facing.
         // Every mutating `Endpoint::Wallet` `POST` route MUST carry the server's `X-XCR-CSRF` /
-        // `X-XCR-Token` header regardless of whether `Origin` / `Sec-Fetch-Site` are omitted!
+        // `X-XCR-Token` header regardless of whether `Origin` / `Sec-Fetch-Site` are omitted,
+        // unless it carries the operator token itself (`Authorization: Bearer`): a browser never
+        // sends that on its own, so it cannot be forged by another page the way a cookie can.
         //
         // The micropass window (`crate::micropass`) has a token of its own, good for its two
         // requests and nothing else: it is the one wallet page other sites can open.
@@ -282,6 +307,7 @@ pub fn serve_live_wallet_gateway_with_options(
         if method == "POST"
             && kind == Endpoint::Wallet
             && path != "/rpc"
+            && !operator_bearer
             && !from_micropass_window
             && !check_csrf_request_allowed(&req_text, &gw.csrf_token)
         {
@@ -408,7 +434,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 )
             }
             ("GET", "/api/receipts") => {
-                if check_csrf_request_allowed(&req_text, &gw.csrf_token) {
+                if operator_bearer || check_csrf_request_allowed(&req_text, &gw.csrf_token) {
                     (
                         "200 OK",
                         "application/json",
@@ -982,8 +1008,10 @@ pub fn serve_live_wallet_gateway_with_options(
                 )
             }
             ("GET", "/api/402/verify") => {
-                let auth = http_guard::header(&req_text, "authorization")
-                    .or_else(|| http_guard::header(&req_text, "x-xcr-payment"))
+                // `X-XCR-Payment` first: on the wallet listener `Authorization` may be the
+                // operator's own `Bearer` token (`crate::operator`).
+                let auth = http_guard::header(&req_text, "x-xcr-payment")
+                    .or_else(|| http_guard::header(&req_text, "authorization"))
                     .unwrap_or("");
                 let resource = query_param(query, "resource")
                     .map(percent_decode)

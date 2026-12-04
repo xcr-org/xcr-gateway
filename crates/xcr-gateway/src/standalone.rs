@@ -24,6 +24,7 @@ use crate::http::{
     check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode, query_param,
 };
 use crate::http_guard::{self, Endpoint};
+use crate::operator::OperatorToken;
 use crate::server::{GatewayListeners, Incoming, Intake};
 use crate::ui::WALLET_AND_POS_HTML;
 
@@ -39,12 +40,31 @@ struct GatewayRuntime {
 
 /// Starts the zero-dependency HTTP/1.1 Consumer Wallet & Merchant POS server on `listeners`
 /// ([`GatewayListeners`]: the wallet page is served only on the loopback wallet listener).
+///
+/// The wallet listener serves only its operator (`crate::operator`): a new token is written to
+/// [`crate::operator::token_path_for_data_dir`] at every start.
 pub fn serve_gateway(listeners: GatewayListeners, data_dir: &Path) -> io::Result<()> {
+    serve_gateway_with_token(listeners, data_dir, None)
+}
+
+/// [`serve_gateway`] with the operator token already issued (`None` issues one), so the caller
+/// can print or open the login link ([`OperatorToken::login_url`]) before serving.
+pub fn serve_gateway_with_token(
+    listeners: GatewayListeners,
+    data_dir: &Path,
+    operator_token: Option<OperatorToken>,
+) -> io::Result<()> {
     let mut rt = GatewayRuntime::open(data_dir)?;
     let csrf_token = generate_csrf_token();
     let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
 
+    let wallet_addr = listeners.wallet_addr();
     let intake = Intake::start_gateway(listeners, 16_384)?;
+    let mut gate = crate::operator::gate_for(
+        wallet_addr,
+        operator_token,
+        &crate::operator::token_path_for_data_dir(data_dir),
+    )?;
     loop {
         let Incoming {
             request: req_text,
@@ -71,9 +91,16 @@ pub fn serve_gateway(listeners: GatewayListeners, data_dir: &Path) -> io::Result
                 continue;
             }
         };
+        // On the wallet listener, only the operator (`crate::operator`).
         let extra_hdrs = http_guard::response_headers(surface, kind);
+        let Some(operator_bearer) = crate::operator::admit_operator(
+            &mut gate, surface, method, path, &req_text, &mut conn, extra_hdrs,
+        ) else {
+            continue;
+        };
         if method == "POST"
             && kind == Endpoint::Wallet
+            && !operator_bearer
             && !check_csrf_request_allowed(&req_text, &csrf_token)
         {
             let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
@@ -297,33 +324,47 @@ mod tests {
         let public_addr = public.local_addr().unwrap();
         let listeners = GatewayListeners::both(public, listener);
         let handle = thread::spawn(move || serve_gateway(listeners, &srv_dir).unwrap());
+        let token = operator_token(&dir);
+        let op = |method: &str, target: &str| {
+            crate::operator::operator_request(addr, &token, method, target, "", b"").unwrap()
+        };
 
-        let (code_ui, html) = http_request(addr, "GET", "/").unwrap();
+        // Another program on this computer gets neither the page nor its CSRF token, nor any of
+        // the wallet's routes, read-only or not.
+        for target in ["/", "/api/state", "/api/history", "/api/light-verify"] {
+            let (code, body) = http_request(addr, "GET", target).unwrap();
+            assert_eq!(code, 401, "{target}: {body}");
+            assert!(!body.contains("const CSRF"), "{target}");
+        }
+        let (code_ui, html) = op("GET", "/");
         assert_eq!(code_ui, 200);
         assert!(html.contains("Credits (∀ / XCR) Wallet"));
         let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
         let csrf = &html[tok_idx..tok_idx + 32];
 
-        let (code_st, st_json) = http_request(addr, "GET", "/api/state").unwrap();
+        let (code_st, st_json) = op("GET", "/api/state");
         assert_eq!(code_st, 200);
         assert!(st_json.contains(r#""pocket_nonce":0"#));
 
-        // Unauthenticated `POST` without `Origin`/`Sec-Fetch-Site` (`curl` attack) must be refused:
+        // Unauthenticated `POST` without `Origin`/`Sec-Fetch-Site` (`curl` attack) must be
+        // refused, with the page's CSRF token or without it:
         let (code_no_tok, _) = http_request(
             addr,
             "POST",
             "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1",
         )
         .unwrap();
-        assert_eq!(code_no_tok, 403);
-
-        let (code_pay, pay_json) = http_request_with_token(
+        assert_eq!(code_no_tok, 401);
+        let (code_csrf_only, _) = http_request_with_token(
             addr,
             "POST",
             "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1",
             csrf,
         )
         .unwrap();
+        assert_eq!(code_csrf_only, 401);
+
+        let (code_pay, pay_json) = op("POST", "/api/pay?chips=495&invoice=CAFE-ZRH-99&regulated=1");
         assert_eq!(code_pay, 200);
         assert!(pay_json.contains(r#""accepted":true"#), "{pay_json}");
         assert!(pay_json.contains(r#""bulletproof_bytes":672"#));
@@ -331,18 +372,15 @@ mod tests {
         assert!(pay_json.contains(r#""fee_burned":"0.000075 XCR""#));
         assert!(pay_json.contains(r#""zk_verified":true"#));
 
-        let (_, vq_json) =
-            http_request_with_token(addr, "POST", "/api/vault/queue?credits=200", csrf).unwrap();
+        let (_, vq_json) = op("POST", "/api/vault/queue?credits=200");
         assert!(vq_json.contains(r#""queued":true"#));
-        let (_, vc_json) =
-            http_request_with_token(addr, "POST", "/api/vault/cancel?id=1", csrf).unwrap();
+        let (_, vc_json) = op("POST", "/api/vault/cancel?id=1");
         assert!(vc_json.contains(r#""cancelled":true"#));
 
-        let (_, lv_json) = http_request(addr, "GET", "/api/light-verify").unwrap();
+        let (_, lv_json) = op("GET", "/api/light-verify");
         assert!(lv_json.contains(r#""verified":true"#));
 
-        let (code_fc, fc_json) =
-            http_request_with_token(addr, "POST", "/api/faucet", csrf).unwrap();
+        let (code_fc, fc_json) = op("POST", "/api/faucet");
         assert_eq!(code_fc, 200);
         assert!(fc_json.contains(r#""faucet":true"#));
 
@@ -409,9 +447,21 @@ mod tests {
             assert_eq!(code, 404, "{target}: {body}");
         }
 
-        let _ = http_request_with_token(addr, "POST", "/api/shutdown", csrf).unwrap();
+        let _ = op("POST", "/api/shutdown");
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The token a gateway serving `data_dir` wrote when it started.
+    fn operator_token(data_dir: &std::path::Path) -> OperatorToken {
+        let path = crate::operator::token_path_for_data_dir(data_dir);
+        for _ in 0..200 {
+            if let Ok(t) = OperatorToken::read(&path) {
+                return t;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("the gateway wrote no operator token to {}", path.display());
     }
 
     #[test]
@@ -425,10 +475,7 @@ mod tests {
         let srv_dir = dir.clone();
         let listeners = GatewayListeners::wallet_only(listener);
         let handle = thread::spawn(move || serve_gateway(listeners, &srv_dir).unwrap());
-
-        let (_, html) = http_request(addr, "GET", "/").unwrap();
-        let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
-        let csrf = html[tok_idx..tok_idx + 32].to_owned();
+        let token = operator_token(&dir);
 
         // Clients that connect and never finish their request. Read one after another on the
         // gateway's own thread, each of these held it for the full read timeout.
@@ -446,7 +493,15 @@ mod tests {
 
         let started = std::time::Instant::now();
         for _ in 0..5 {
-            let (code, body) = http_request(addr, "GET", "/api/checkout-status").unwrap();
+            let (code, body) = crate::operator::operator_request(
+                addr,
+                &token,
+                "GET",
+                "/api/checkout-status",
+                "",
+                b"",
+            )
+            .unwrap();
             assert_eq!((code, body.as_str()), (200, r#"{"paid":false}"#));
         }
         assert!(
@@ -456,7 +511,7 @@ mod tests {
         );
         drop(stalled);
 
-        let _ = http_request_with_token(addr, "POST", "/api/shutdown", &csrf).unwrap();
+        let _ = crate::operator::operator_request(addr, &token, "POST", "/api/shutdown", "", b"");
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

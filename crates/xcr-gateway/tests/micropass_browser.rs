@@ -288,6 +288,22 @@ fn the_micropass_works_in_a_real_browser() {
     cli_init_wallet(&visitor_wallet, [0xD2; 32], node).unwrap();
     let shop = start_gateway(&shop_wallet, node, true);
     let wallet = start_gateway(&visitor_wallet, node, false);
+    // The visitor signs in to their own wallet the way `--open` does it: a local launcher page
+    // that sends the browser to the login link (`xcr_gateway::operator`).
+    let token_path = xcr_gateway::operator::token_path_for_wallet(&visitor_wallet, DEVNET);
+    let mut token = None;
+    for _ in 0..400 {
+        if let Ok(t) = xcr_gateway::operator::OperatorToken::read(&token_path) {
+            token = Some(t);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let launcher = dir.join("login.html");
+    token
+        .expect("the visitor's gateway wrote no operator token")
+        .write_login_launcher(wallet, &launcher)
+        .unwrap();
     let sites: Vec<String> = (0..4)
         .map(|_| format!("http://{}", start_site(shop, wallet)))
         .collect();
@@ -299,6 +315,7 @@ fn the_micropass_works_in_a_real_browser() {
         .arg(&script)
         .env("XCR_SHOP", format!("http://{shop}"))
         .env("XCR_WALLET", format!("http://{wallet}"))
+        .env("XCR_WALLET_LAUNCHER", &launcher)
         .env("XCR_SITES", sites.join(","))
         .env("XCR_SUMMARY", &summary)
         .status()

@@ -18,8 +18,9 @@ use xcr_cli::merchant::{
 use xcr_cli::{
     cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2, cli_shutdown_daemon,
 };
+use xcr_gateway::http_request;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
-use xcr_gateway::{http_request, http_request_with_token};
+use xcr_gateway::operator::{OperatorToken, operator_request, token_path_for_wallet};
 use xcr_net::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
@@ -99,20 +100,41 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn start_gateway(shop: &Path, node: SocketAddr) -> SocketAddr {
+/// A shop's gateway: the public listener its customers use, and the wallet listener with the
+/// operator token for the shop's own terminal.
+struct ShopGateway {
+    public: SocketAddr,
+    wallet: SocketAddr,
+    token: OperatorToken,
+}
+
+fn start_gateway(shop: &Path, node: SocketAddr) -> ShopGateway {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let gw = listener.local_addr().unwrap();
+    let public_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wallet = listener.local_addr().unwrap();
+    let public = public_listener.local_addr().unwrap();
     let shop_path = shop.to_path_buf();
+    let token_path = token_path_for_wallet(shop, xcr_consensus::NetworkProfile::LocalDevnet);
     std::thread::spawn(move || {
         let _ = serve_live_wallet_gateway(
-            xcr_gateway::GatewayListeners::wallet_only(listener),
+            xcr_gateway::GatewayListeners::both(public_listener, listener),
             &shop_path,
             node,
             "practice".into(),
             xcr_consensus::NetworkProfile::LocalDevnet,
         );
     });
-    gw
+    for _ in 0..400 {
+        if let Ok(token) = OperatorToken::read(&token_path) {
+            return ShopGateway {
+                public,
+                wallet,
+                token,
+            };
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the gateway wrote no operator token");
 }
 
 fn xcr(s: &str) -> Amount {
@@ -140,7 +162,8 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     cli_init_wallet(&customer, customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
-    let gw = start_gateway(&shop, node);
+    let shop_gw = start_gateway(&shop, node);
+    let gw = shop_gw.public;
 
     // The checkout asks the customer's wallet for a receipt.
     let (code, body) = http_request(
@@ -202,30 +225,30 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     assert!(status.contains(r#""refundable":true"#), "{status}");
     let receipt_id = json_string_field(&status, "receipt_id").unwrap();
 
-    // Receipts and refunds are for the shop's own terminal only (require session CSRF token).
-    let (code, _) = http_request(gw, "GET", "/api/receipts").unwrap();
-    assert_eq!(code, 403);
-    let (code_unauth_refund, _) = http_request(
-        gw,
-        "POST",
-        &format!("/api/refund?id={receipt_id}&amount=2.00"),
-    )
-    .unwrap();
-    assert_eq!(code_unauth_refund, 403);
-
-    let (_, html) = http_request(gw, "GET", "/").unwrap();
-    let tok_at = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
-    let csrf = &html[tok_at..tok_at + 32];
+    // Receipts and refunds are for the shop's own terminal only: not on the public listener,
+    // and on the wallet listener only for its operator.
+    let wallet = shop_gw.wallet;
+    for at in [gw, wallet] {
+        let (code, _) = http_request(at, "GET", "/api/receipts").unwrap();
+        assert_ne!(code, 200);
+        let (code_unauth_refund, _) = http_request(
+            at,
+            "POST",
+            &format!("/api/refund?id={receipt_id}&amount=2.00"),
+        )
+        .unwrap();
+        assert_ne!(code_unauth_refund, 200);
+    }
+    let owner = |method: &str, target: &str| {
+        operator_request(wallet, &shop_gw.token, method, target, "", b"").unwrap()
+    };
+    let (code, receipts) = owner("GET", "/api/receipts");
+    assert_eq!(code, 200, "{receipts}");
+    assert!(receipts.contains(&receipt_id), "{receipts}");
 
     // The shop refunds part of it. Nothing in the request names the customer.
     let shop_before = balance(&shop, node);
-    let (code, refund) = http_request_with_token(
-        gw,
-        "POST",
-        &format!("/api/refund?id={receipt_id}&amount=2.00"),
-        csrf,
-    )
-    .unwrap();
+    let (code, refund) = owner("POST", &format!("/api/refund?id={receipt_id}&amount=2.00"));
     assert_eq!(code, 200, "{refund}");
     assert_eq!(json_bool_field(&refund, "accepted"), Some(true), "{refund}");
     assert_eq!(
@@ -254,13 +277,7 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     assert_eq!(balance(&customer, node), before_scan.saturating_add(amount));
 
     // A return address takes one refund.
-    let (_, again) = http_request_with_token(
-        gw,
-        "POST",
-        &format!("/api/refund?id={receipt_id}&amount=1.00"),
-        csrf,
-    )
-    .unwrap();
+    let (_, again) = owner("POST", &format!("/api/refund?id={receipt_id}&amount=1.00"));
     assert_eq!(json_bool_field(&again, "accepted"), Some(false), "{again}");
     assert!(again.contains("Already refunded"), "{again}");
 
@@ -310,7 +327,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
     let (customer_addr, _) = cli_init_wallet(&customer, customer_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let customer_seed = xcr_cli::cli_keys_seed(&customer_seed);
-    let gw = start_gateway(&exchange, node);
+    let gw = start_gateway(&exchange, node).public;
 
     // The exchange's deposit link pays its public pocket and asks for travel-rule details.
     let (_, body) = http_request(
@@ -414,7 +431,7 @@ fn reserves_report_is_checked_against_live_balances() {
     // The keys come from the wallet's seed on the network the CLI runs for.
     let exchange_seed = xcr_cli::cli_keys_seed(&exchange_seed);
     cli_init_wallet(&dir.join("other.wallet"), [0xF2; 32], node).unwrap();
-    let gw = start_gateway(&exchange, node);
+    let gw = start_gateway(&exchange, node).public;
 
     // Nothing published yet.
     let (code, _) = http_request(gw, "GET", "/api/reserves").unwrap();

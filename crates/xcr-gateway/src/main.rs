@@ -34,7 +34,8 @@ use xcr_gateway::explorer::{
     explorer_seeds_for_network, explorer_snapshot_json_for_network, serve_explorer_for_network,
 };
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
-use xcr_gateway::{GatewayListeners, serve_gateway};
+use xcr_gateway::operator::{OperatorToken, token_path_for_data_dir, token_path_for_wallet};
+use xcr_gateway::{GatewayListeners, serve_gateway_with_token};
 
 fn try_open_browser(url: &str) {
     if cfg!(target_os = "windows") {
@@ -92,11 +93,39 @@ fn bind_gateway_listeners(public: Option<&str>, wallet: Option<&str>) -> Gateway
     }
 }
 
-/// Prints where each listener is, and returns the wallet page's URL if it is on.
-fn print_listeners(listeners: &GatewayListeners) -> Option<String> {
-    let wallet_url = listeners.wallet_addr().map(|a| format!("http://{a}"));
-    match &wallet_url {
-        Some(url) => println!("  Wallet page    : {url}  (this computer only)"),
+/// Issues the wallet listener's operator token (`xcr_gateway::operator`) at `token_path`, if
+/// there is a wallet listener, prints where each listener is, and returns the token with the
+/// page that logs a browser in (for `--open`). The token itself is never printed: terminal output often ends up in
+/// service logs. It is in the file, which only this user can read.
+fn print_listeners(
+    listeners: &GatewayListeners,
+    token_path: &std::path::Path,
+) -> Option<(OperatorToken, String)> {
+    let login = listeners.wallet_addr().map(|a| {
+        let token = OperatorToken::issue(token_path).unwrap_or_else(|e| {
+            eprintln!(
+                "failed to write the operator token to {}: {e}",
+                token_path.display()
+            );
+            process::exit(1);
+        });
+        // `--open` opens a launcher page holding the login URL, never the URL itself: a
+        // command line can be read by every user of the computer.
+        let launcher = std::path::PathBuf::from(format!("{}.html", token_path.display()));
+        if let Err(e) = token.write_login_launcher(a, &launcher) {
+            eprintln!("failed to write {}: {e}", launcher.display());
+            process::exit(1);
+        }
+        (token, launcher.display().to_string(), a)
+    });
+    match &login {
+        Some((_, _, a)) => {
+            println!("  Wallet page    : http://{a}  (this computer only)");
+            println!(
+                "  Wallet login   : --open, or http://{a}/login#<token>  (token in {}; programs send Authorization: Bearer <token>)",
+                token_path.display()
+            );
+        }
         None => {
             println!("  Wallet page    : off  (start with --wallet-http 127.0.0.1:PORT to open it)")
         }
@@ -105,7 +134,7 @@ fn print_listeners(listeners: &GatewayListeners) -> Option<String> {
         Some(a) => println!("  Public checkout: http://{a}  (shop endpoints only, no wallet)"),
         None => println!("  Public checkout: off  (add --http ADDR to serve customers)"),
     }
-    wallet_url
+    login.map(|(token, url, _)| (token, url))
 }
 
 fn main() {
@@ -354,9 +383,9 @@ fn main() {
         println!("  Connected Node : {target_node} ({network_label})");
         println!("  Wallet Seed    : {}", w_path.display());
         let listeners = bind_gateway_listeners(public_bind.as_deref(), wallet_bind.as_deref());
-        let wallet_url = print_listeners(&listeners);
+        let login = print_listeners(&listeners, &token_path_for_wallet(&w_path, network));
         println!("==========================================================================");
-        if let (true, Some(url)) = (open_browser, &wallet_url) {
+        if let (true, Some((_, url))) = (open_browser, &login) {
             try_open_browser(url);
         }
         for res in &stream_resources {
@@ -380,6 +409,7 @@ fn main() {
                 webhook_url,
                 webhook_secret,
                 stream_resources,
+                operator_token: login.map(|(token, _)| token),
             },
         ) {
             eprintln!("live wallet gateway error: {err}");
@@ -391,13 +421,14 @@ fn main() {
     println!("==========================================================================");
     println!("  Credits (∀ / XCR) — Consumer Wallet & Merchant POS Gateway");
     let listeners = bind_gateway_listeners(public_bind.as_deref(), wallet_bind.as_deref());
-    let wallet_url = print_listeners(&listeners);
+    let login = print_listeners(&listeners, &token_path_for_data_dir(&data_dir));
     println!("==========================================================================");
-    if let (true, Some(url)) = (open_browser, &wallet_url) {
+    if let (true, Some((_, url))) = (open_browser, &login) {
         try_open_browser(url);
     }
 
-    if let Err(err) = serve_gateway(listeners, &data_dir) {
+    if let Err(err) = serve_gateway_with_token(listeners, &data_dir, login.map(|(token, _)| token))
+    {
         eprintln!("gateway error: {err}");
         process::exit(1);
     }

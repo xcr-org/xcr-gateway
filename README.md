@@ -33,7 +33,21 @@ The gateway serves two kinds of caller on two separate sockets. A request can re
 | Flag | Serves | May bind to | Default |
 | --- | --- | --- | --- |
 | `--http ADDR` | **Public listener.** Only what a shop gives its customers: `/embed/xcr-checkout.js`, `/embed/xcr-micropass.js`, `/api/invoice-uri`, `/api/qr.svg`, `/api/checkout-status`, `/api/pay-button`, `/api/receipt`, `/api/receipt-key`, `/api/reserves`, `/api/cover-fee`, `/api/402/challenge`, `/api/402/verify`, `/api/402/stream*`, `/api/relay`, `/api/relay-status` and `/.well-known/xcr-pay.json`. Every other path, including the wallet page, `/api/state`, `/api/pay`, `/api/backup`, `/rpc` and `/mcp`, answers `404`. | Any address. Safe to put behind a reverse proxy. | `127.0.0.1:8080` when neither flag is given |
-| `--wallet-http ADDR` | **Wallet listener.** The browser wallet, everything it uses, `/rpc`, `/mcp` and the micropass window (`/micropass`). | A loopback IP address only (`127.0.0.1:PORT` or `[::1]:PORT`). The gateway refuses to start with any other address, including `localhost`. | Off unless the flag is given |
+| `--wallet-http ADDR` | **Wallet listener.** The browser wallet, everything it uses, `/rpc`, `/mcp` and the micropass window (`/micropass`), for the wallet's operator only (see [Signing in to the wallet listener](#signing-in-to-the-wallet-listener)). | A loopback IP address only (`127.0.0.1:PORT` or `[::1]:PORT`). The gateway refuses to start with any other address, including `localhost`. | Off unless the flag is given |
+
+### Signing in to the wallet listener
+
+Every request on the wallet listener must come from the wallet's operator, not merely from this computer: any other program on the computer can connect to `127.0.0.1`, and before this check it could read the wallet page (and the CSRF token in it), the balance, the history and the contacts.
+
+- **The operator token.** At every start the gateway writes a new random token to a file that only the user running the gateway can read (mode `0600` on Unix): beside the wallet file for the live gateway (`shop.wallet` gets `shop.operator-token` on Mainnet and `shop.testnet.operator-token` on the practice network; the startup banner prints the path), and `operator-token` in `--data-dir` for the standalone gateway. The token is never printed.
+- **Browsers.** `--open` opens a local page (`<token file>.html`, also owner-only) that sends the browser to `http://127.0.0.1:PORT/login#<token>`. The token is in the URL fragment, which the browser never sends to a server; the login page removes it from the address bar and exchanges it once for an `HttpOnly; SameSite=Strict` session cookie. Without `--open`, open that address yourself with the token from the file. A restarted gateway makes a new token, so sign in again after a restart. The micropass window (`/micropass`) works only in a browser that has signed in.
+- **Programs.** Send `Authorization: Bearer <token>`. A request with the token needs no CSRF header.
+- **Everything else** on the wallet listener, including `GET /` and the read-only routes such as `/api/state`, `/api/history`, `/api/contacts` and `/api/subs`, answers `401`. Only the login page and the micropass window are served without the token, and neither holds a secret.
+
+```bash
+# A script on the shop's computer reading the wallet's state.
+curl -H "Authorization: Bearer $(cat shop.operator-token)" http://127.0.0.1:8081/api/state
+```
 
 ### Common commands
 
@@ -64,7 +78,7 @@ xcr-gateway --explorer --http 127.0.0.1:8080
 | `--password PASS` | The wallet file's passphrase, if it is encrypted. |
 | `--webhook URL` | Send a signed `POST` when a payment settles. Requires a secret of at least 16 characters, from `--webhook-secret SECRET` or the `XCR_WEBHOOK_SECRET` environment variable. The environment variable keeps the secret out of the process list. |
 | `--stream SPEC` | Sell a metered stream. Repeat the option for each stream. Example: `--stream v1/chat,unit=sse-event,price_pico=250000,interval=20,credit=40,max_units=100000,upstream=http://127.0.0.1:9000/v1/chat`. Requires the live wallet (`--testnet`, `--mainnet`, `--node` or `--wallet`). |
-| `--open` | Open the wallet page in your browser. Requires `--wallet-http`. With `--explorer`, it opens the explorer page. |
+| `--open` | Open the wallet page in your browser, signed in with the operator token. Requires `--wallet-http`. With `--explorer`, it opens the explorer page. |
 | `--relay` | Run the relay desk only. It holds no wallet and uses `--http` only. |
 | `--explorer`, `--seeds NAME=IP:PORT,...` | Run the explorer only, optionally against the nodes you name. It holds no wallet and uses `--http` only. |
 | `--snapshot FILE` | Probe the validators once, write the explorer JSON to `FILE`, and exit. |
@@ -76,15 +90,15 @@ With no network, node or wallet flag, the gateway runs standalone: it serves the
 ### Security notes
 
 - **Reverse proxies:** point the proxy at the `--http` address and at nothing else. A proxy makes every request arrive from `127.0.0.1`, and most set `Host` to the address they forward to, so behind a proxy a customer's request cannot be told from the owner's by its source or headers. For that reason the wallet has a socket of its own, and the public listener has no route to it.
-- **Wallet listener checks:** every request on the wallet listener must come from this computer, name a loopback address or `localhost` in `Host`, and come from the wallet's own page or a local program. Requests that carry `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` are refused, which catches a proxy pointed at the wallet by mistake. Not every proxy sends these headers, so do not rely on this check. Every wallet `POST` that changes something requires the `X-XCR-CSRF` or `X-XCR-Token` header. The wallet listener never sends a CORS header.
+- **Wallet listener checks:** every request on the wallet listener must come from this computer, name a loopback address or `localhost` in `Host`, come from the wallet's own page or a local program, and carry the operator's session cookie or token (see [Signing in to the wallet listener](#signing-in-to-the-wallet-listener)). Requests that carry `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` are refused, which catches a proxy pointed at the wallet by mistake. Not every proxy sends these headers, so do not rely on this check. Every wallet `POST` that changes something requires the `X-XCR-CSRF` or `X-XCR-Token` header unless it carries the operator token as `Authorization: Bearer`. The wallet listener never sends a CORS header.
 - **CORS:** `Access-Control-Allow-Origin: *` is sent only on the public listener's customer checkout endpoints. The stream, relay and covered-fee endpoints are for programs and carry no CORS header.
-- **Using the wallet from another machine:** tunnel to the wallet listener, for example `ssh -L 8081:127.0.0.1:8081 shop-host`, and open `http://127.0.0.1:8081`. Do not expose the wallet through a proxy or a public bind.
+- **Using the wallet from another machine:** tunnel to the wallet listener, for example `ssh -L 8081:127.0.0.1:8081 shop-host`, and open `http://127.0.0.1:8081/login#<token>` with the token from the shop host's token file. Do not expose the wallet through a proxy or a public bind.
 - **Request handling:** the gateway rejects `Transfer-Encoding` (`501`), malformed, repeated or conflicting `Content-Length` and any request head that two HTTP readers could understand differently (`400`), and oversized requests (`413`, `431`). Each connection is read and answered on its own thread, with deadlines on the whole read and the whole write (`408`) and a limit on open connections (`503`), so a slow client cannot stall the gateway.
 - **Atomic-swap contract:** `swaps/CreditAtomicSwap.sol` records the amount of ERC-20 tokens actually received and reverts if it is less than the amount asked for.
 
 ### Use as a library
 
-`serve_gateway` and the `serve_live_wallet_gateway*` functions take a `GatewayListeners` value (`public_only`, `wallet_only` or `both`). The wallet listener must be bound to a loopback address; otherwise the functions return `InvalidInput`. `LiveGatewayOptions` carries the wallet passphrase, the webhook settings and the stream resources.
+`serve_gateway` and the `serve_live_wallet_gateway*` functions take a `GatewayListeners` value (`public_only`, `wallet_only` or `both`). The wallet listener must be bound to a loopback address; otherwise the functions return `InvalidInput`. `LiveGatewayOptions` carries the wallet passphrase, the webhook settings, the stream resources and, optionally, an operator token already issued with `operator::OperatorToken::issue` (otherwise the gateway issues one at `operator::token_path_for_wallet`). `serve_gateway_with_token` does the same for the standalone gateway. `operator::operator_request` sends a request to the wallet listener as its operator.
 
 ## Develop
 

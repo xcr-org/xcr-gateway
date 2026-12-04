@@ -469,6 +469,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     let (_, mcp_agent_addr) = funded_agent(agent_seed, node);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let buyer_gw = listener.local_addr().unwrap();
+    let token_path = xcr_gateway::operator::token_path_for_wallet(&buyer_wallet, DEVNET);
     std::thread::spawn(move || {
         let _ = xcr_gateway::live_wallet::serve_live_wallet_gateway(
             xcr_gateway::GatewayListeners::wallet_only(listener),
@@ -478,9 +479,16 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
             DEVNET,
         );
     });
-    let page = http_exchange(buyer_gw, "GET", "/", "", b"").unwrap().2;
-    let at = page.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
-    let token = page[at..at + 32].to_owned();
+    // The buyer's agent is the wallet's operator: it sends the token the gateway wrote.
+    let mut operator = None;
+    for _ in 0..400 {
+        if let Ok(t) = xcr_gateway::operator::OperatorToken::read(&token_path) {
+            operator = Some(t);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let token = operator.expect("no operator token").as_str().to_owned();
     let mcp = |tool: &str, args: &str| -> String {
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"{tool}","arguments":{args}}}}}"#
@@ -489,7 +497,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
             buyer_gw,
             "POST",
             "/mcp",
-            &format!("X-XCR-CSRF: {token}\r\nContent-Type: application/json\r\n"),
+            &format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"),
             req.as_bytes(),
         )
         .unwrap();
@@ -501,7 +509,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         buyer_gw,
         "POST",
         "/mcp",
-        &format!("X-XCR-CSRF: {token}\r\n"),
+        &format!("Authorization: Bearer {token}\r\n"),
         br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
     )
     .unwrap();
@@ -603,7 +611,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         buyer_gw,
         "POST",
         "/mcp",
-        &format!("X-XCR-CSRF: {token}\r\n"),
+        &format!("Authorization: Bearer {token}\r\n"),
         format!(
             r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"xcr_stream_voucher","arguments":{{"channel_id":"{channel_hex}","units_received":10}}}}}}"#
         )

@@ -25,7 +25,8 @@
 //! ([`host_is_local`], which stops DNS rebinding), not come from another site ([`cross_site`]),
 //! and not have passed through a proxy ([`came_through_a_proxy`]). It never carries a CORS
 //! header, and every mutating wallet `POST` requires the server's `X-XCR-CSRF` / `X-XCR-Token`
-//! header.
+//! header. None of that tells the owner from another program on the same computer: after
+//! [`admit`], `crate::operator` lets only the operator through.
 
 use crate::server::Surface;
 
@@ -75,7 +76,9 @@ const STREAM_POSTS: [&str; 4] = [
 pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
     match method {
         "GET" if SHOP_GETS.contains(&path) => Endpoint::Shop { cors: true },
-        "GET" if path == "/micropass" => Endpoint::Popup,
+        // The operator's login page (`crate::operator`) holds no secret, and `--open` reaches it
+        // from a local file, which browsers count as another site.
+        "GET" if path == "/micropass" || path == "/login" => Endpoint::Popup,
         // A customer's wallet app or cross-origin checkout posts its encrypted receipt here.
         "POST" if path == "/api/receipt" => Endpoint::Shop { cors: true },
         // A customer's wallet app (not a browser) posts its signed payment here.
@@ -382,6 +385,9 @@ mod tests {
             assert_eq!(endpoint("GET", p), Endpoint::Wallet, "{p}");
         }
         assert_eq!(endpoint("GET", "/micropass"), Endpoint::Popup);
+        assert_eq!(endpoint("GET", "/login"), Endpoint::Popup);
+        assert_eq!(endpoint("POST", "/login"), Endpoint::Wallet);
+        assert_eq!(endpoint("POST", "/api/login"), Endpoint::Wallet);
         assert_eq!(endpoint("POST", "/micropass"), Endpoint::Wallet);
         for p in [
             "/api/micropass/request",

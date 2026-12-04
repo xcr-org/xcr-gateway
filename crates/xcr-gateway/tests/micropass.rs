@@ -91,7 +91,62 @@ fn start_gateway(wallet: &Path, node: SocketAddr) -> SocketAddr {
     thread::spawn(move || {
         serve_live_wallet_gateway(listeners, &w, node, "practice".into(), DEVNET)
     });
+    let token_file = xcr_gateway::operator::token_path_for_wallet(wallet, DEVNET);
+    OPERATORS.lock().unwrap().push((addr, token_file, None));
     addr
+}
+
+/// The operator token file of each visitor's wallet listener, and its session cookie once
+/// logged in (`xcr_gateway::operator`).
+static OPERATORS: std::sync::Mutex<Vec<(SocketAddr, PathBuf, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The `Cookie:` line of the visitor's own browser session on their wallet listener at `addr`
+/// (logging in the first time). The wallet page and the micropass window both send it.
+fn session_cookie(addr: SocketAddr) -> String {
+    let (path, known) = OPERATORS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(a, ..)| *a == addr)
+        .map(|(_, p, c)| (p.clone(), c.clone()))
+        .expect("not a wallet listener started by this test");
+    if let Some(cookie) = known {
+        return cookie;
+    }
+    let mut token = None;
+    for _ in 0..400 {
+        if let Ok(t) = xcr_gateway::operator::OperatorToken::read(&path) {
+            token = Some(t);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let token = token.expect("the gateway wrote no operator token");
+    let r = send(
+        addr,
+        "POST",
+        "/api/login",
+        &format!(
+            "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {}\r\n",
+            host(addr),
+            token.as_str()
+        ),
+        "",
+    );
+    assert_eq!(r.code, 200, "{}", r.body);
+    let set = r
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .expect("login sets a cookie");
+    let cookie = format!("Cookie: {}\r\n", set.split(';').next().unwrap());
+    for entry in OPERATORS.lock().unwrap().iter_mut() {
+        if entry.0 == addr {
+            entry.2 = Some(cookie.clone());
+        }
+    }
+    cookie
 }
 
 /// A site's gateway: what it serves its visitors, on a public listener with no wallet page.
@@ -145,10 +200,13 @@ fn opened_by_other_site(addr: SocketAddr) -> String {
     )
 }
 
+/// A request from the wallet's own pages (the wallet page, or the micropass window), in the
+/// visitor's logged-in browser.
 fn same_origin(addr: SocketAddr) -> String {
     format!(
-        "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n",
-        host(addr)
+        "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\n{}",
+        host(addr),
+        session_cookie(addr)
     )
 }
 
@@ -160,7 +218,7 @@ fn token_in(page: &str, marker: &str) -> String {
 /// The wallet page's own token.
 fn wallet_token(addr: SocketAddr) -> String {
     token_in(
-        &send(addr, "GET", "/", &host(addr), "").body,
+        &send(addr, "GET", "/", &same_origin(addr), "").body,
         "const CSRF = \"",
     )
 }
@@ -177,7 +235,11 @@ fn stop(addr: SocketAddr, dir: PathBuf) {
         addr,
         "POST",
         "/api/shutdown",
-        &format!("{}X-XCR-CSRF: {}\r\n", host(addr), wallet_token(addr)),
+        &format!(
+            "{}X-XCR-CSRF: {}\r\n",
+            same_origin(addr),
+            wallet_token(addr)
+        ),
         "",
     );
     assert_eq!(r.code, 200, "{}", r.body);
@@ -424,9 +486,21 @@ fn other_sites_cannot_ask_for_a_payment_confirm_one_or_touch_budgets() {
         assert!(!r.body.contains("news.example"), "{}", r.body);
     }
 
-    // A local program with no token gets nowhere either.
+    // A local program with no token gets nowhere either, nor one with only the window's token:
+    // the window's requests need the visitor's own session too.
     let r = send(addr, "POST", "/api/micropass/request", &host(addr), &body);
-    assert_eq!(r.code, 403, "{}", r.body);
+    assert_eq!(r.code, 401, "{}", r.body);
+    let r = send(
+        addr,
+        "POST",
+        "/api/micropass/request",
+        &format!(
+            "{}Origin: http://{addr}\r\nSec-Fetch-Site: same-origin\r\nX-XCR-Token: {window}\r\nContent-Type: application/json\r\n",
+            host(addr)
+        ),
+        &body,
+    );
+    assert_eq!(r.code, 401, "{}", r.body);
     // The window's token is good for its two requests only: not for budgets, not for the wallet.
     for path in [
         "/api/micropass/site?origin=https%3A%2F%2Fevil.example&monthly=100&ceiling=100",
