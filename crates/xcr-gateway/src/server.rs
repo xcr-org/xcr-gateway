@@ -483,6 +483,37 @@ fn wake_address(local: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, local.port())
 }
 
+/// Connections that were answered `503`, held open for a moment so the answer arrives.
+///
+/// Closing one at once, with the client's request still unread, resets the connection, and a
+/// reset can destroy the `503` before the client has read it (Windows does this reliably). So
+/// only the write side is closed, and the socket is let go after [`LINGER`], or sooner when
+/// more than [`TurnedAway::MAX`] are held: being turned away must stay cheap for the gateway.
+#[derive(Default)]
+struct TurnedAway(VecDeque<(Instant, TcpStream)>);
+
+impl TurnedAway {
+    const MAX: usize = 64;
+
+    fn keep(&mut self, stream: TcpStream) {
+        let _ = stream.shutdown(Shutdown::Write);
+        if self.0.len() == Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back((Instant::now(), stream));
+    }
+
+    fn forget_expired(&mut self) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(since, _)| since.elapsed() >= LINGER)
+        {
+            self.0.pop_front();
+        }
+    }
+}
+
 fn accept_loop(
     listener: &TcpListener,
     surface: Surface,
@@ -491,6 +522,7 @@ fn accept_loop(
     stop: &AtomicBool,
     slots: &Arc<Slots>,
 ) {
+    let mut turned_away = TurnedAway::default();
     loop {
         let accepted = listener.accept();
         if stop.load(Ordering::SeqCst) {
@@ -501,10 +533,12 @@ fn accept_loop(
             thread::sleep(Duration::from_millis(50));
             continue;
         };
+        turned_away.forget_expired();
         let Some(permit) = slots.acquire(peer.ip()) else {
             // A few bytes into an empty send buffer: this cannot wait.
             let _ = stream.set_nonblocking(true);
             let _ = stream.write(&busy_response());
+            turned_away.keep(stream);
             continue;
         };
         let queue = Arc::clone(queue);

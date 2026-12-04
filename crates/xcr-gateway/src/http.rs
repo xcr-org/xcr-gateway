@@ -15,6 +15,9 @@ use crate::http_guard;
 /// How long a client has to take a whole response (or one chunk of a streamed one).
 pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 
+/// The most [`write_all_within`] hands the kernel in one call.
+const WRITE_PIECE: usize = 64 * 1024;
+
 /// Writes all of `bytes` within `within`, however slowly the other side reads: the limit is on
 /// the whole write, not on each part of it, so a reader that takes a byte now and then cannot
 /// hold the writer for longer.
@@ -31,7 +34,11 @@ pub(crate) fn write_all_within(
             return Err(io::ErrorKind::TimedOut.into());
         }
         stream.set_write_timeout(Some(left))?;
-        match stream.write(&bytes[written..]) {
+        // One bounded piece at a time. Windows takes a single write of any size into kernel
+        // memory at once, whether or not the other side is reading, so a whole large answer
+        // handed over in one call would never meet the deadline there.
+        let end = bytes.len().min(written + WRITE_PIECE);
+        match stream.write(&bytes[written..end]) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => written += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
