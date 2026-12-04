@@ -411,12 +411,14 @@
       const u = encodeURIComponent(document.getElementById('coldIn').value);
       const r = await apiPost(`/api/cold/sign?unsigned=${u}`);
       document.getElementById('coldIn').value = r.ok ? r.signed_uri : (r.error || 'Failed');
+      if (r.ok) alert(r.review.join('\n'));
     }
     async function signMultisig() {
       const p = encodeURIComponent(document.getElementById('msigPolicy').value);
       const u = encodeURIComponent(document.getElementById('msigUnsigned').value);
       const r = await apiPost(`/api/multisig/sign?policy=${p}&unsigned=${u}`);
       document.getElementById('msigBox').value = r.ok ? r.share_uri : (r.error || 'Failed');
+      if (r.ok) alert(r.review.join('\n'));
     }
     let activeChanId = '';
     async function lockHtlcSwap() {

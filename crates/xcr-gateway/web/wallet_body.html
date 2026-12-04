@@ -190,7 +190,7 @@
         </div>
         <textarea id="shamirBox" rows="2" class="mono" placeholder="xcrshare1_... Guardian Shares"></textarea>
         <div style="display:flex;gap:6px;">
-          <input type="text" id="coldIn" placeholder="Paste xcrunsigned1_... to offline-sign" class="mono" />
+          <input type="text" id="coldIn" placeholder="Paste xcrunsigned2_... (or its QR parts) to offline-sign" class="mono" />
           <button class="sec" onclick="coldSignUi()">Cold-Sign</button>
         </div>
         <label>3-Line Merchant Website Embed (`0%` Card Fees)
@@ -202,7 +202,7 @@
       <div class="card">
         <h2>10. Multisig Co-Signing (k-of-n Hybrid Signatures)</h2>
         <input type="text" id="msigPolicy" placeholder="Paste the account's xcrmsig1_... policy" class="mono" />
-        <input type="text" id="msigUnsigned" placeholder="Paste xcrunsigned1_... from the multisig account" class="mono" />
+        <input type="text" id="msigUnsigned" placeholder="Paste xcrunsigned2_... (or its QR parts) from the multisig account" class="mono" />
         <button class="sec" onclick="signMultisig()">Sign as This Member</button>
         <textarea id="msigBox" rows="2" class="mono" placeholder="xcrshare1_... member signature: send it to whoever combines the shares"></textarea>
       </div>
