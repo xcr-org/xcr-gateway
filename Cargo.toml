@@ -28,6 +28,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
+# Arithmetic overflow stops the program instead of wrapping silently, as in debug builds:
+# a wrapped amount or fee is worse than a crash.
+overflow-checks = true
 opt-level = 3
 lto = "thin"
 codegen-units = 1
