@@ -4,6 +4,19 @@
 # result as explorer.json on the `explorer-data` branch, which the page reads. The branch is
 # replaced on each run (one commit), so it never grows and `main` stays untouched.
 #
+# The work is split in two jobs so that nothing which touches the network can write to the
+# repository:
+#
+# - `snapshot` builds the gateway and talks to live peers. Its token can only read, the checkout
+#   leaves no credentials on disk, and no secret is passed to any step.
+# - `publish` holds the only write token. It checks out nothing and runs no code from this
+#   repository or from the build: it takes the one file the first job produced, refuses it
+#   unless it is the small flat JSON object the explorer page expects (see the check below),
+#   and pushes it.
+#
+# Every action is pinned to a commit. To update one, replace the hash and the version comment
+# together (`git ls-remote https://github.com/OWNER/REPO refs/tags/vX.Y.Z`).
+#
 # A stopgap until the explorer has its own HTTPS server with live address lookups.
 # GitHub may delay scheduled runs, and pauses them after 60 days without repository activity.
 name: Practice network explorer
@@ -15,8 +28,8 @@ on:
     - cron: "*/10 * * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+# Nothing by default: each job states what it needs.
+permissions: {}
 
 concurrency:
   group: explorer-snapshot
@@ -26,41 +39,125 @@ jobs:
   snapshot:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       # The gateway only needs rebuilding when the code changes.
       - name: Restore the gateway build
         id: bin
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: bin/xcr-gateway
           key: xcr-gateway-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs') }}
 
+      # rustup is part of the runner image.
       - name: Install Rust
         if: steps.bin.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Cache Cargo
         if: steps.bin.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build xcr-gateway
         if: steps.bin.outputs.cache-hit != 'true'
         run: |
-          cargo build --release -p xcr-gateway
+          cargo build --release --locked -p xcr-gateway
           mkdir -p bin
           cp target/release/xcr-gateway bin/
 
+      # Talks to live peers. What they answer ends up in explorer.json, so from here on that
+      # file is untrusted: the publish job checks it before it goes anywhere.
       - name: Probe the validators
         run: bin/xcr-gateway --snapshot explorer.json
 
+      - name: Hand the snapshot to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: explorer-snapshot
+          path: explorer.json
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the snapshot
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: explorer-snapshot
+          path: incoming
+
+      # The file was written by a program that had just read answers from peers nobody
+      # controls. Publish it only if it is what the explorer page reads: one small flat JSON
+      # object of numbers, booleans and short plain strings. Anything that could be markup,
+      # a nested structure or a large payload stops the run.
+      - name: Check the snapshot
+        run: |
+          python3 - incoming/explorer.json <<'PY'
+          import json, re, sys
+
+          path = sys.argv[1]
+          raw = open(path, "rb").read()
+          if len(raw) > 8192:
+              sys.exit(f"snapshot is {len(raw)} bytes; at most 8192 are published")
+
+          def no_duplicates(pairs):
+              keys = [k for k, _ in pairs]
+              if len(keys) != len(set(keys)):
+                  sys.exit("snapshot repeats a key")
+              return dict(pairs)
+
+          doc = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates)
+          if not isinstance(doc, dict) or not 1 <= len(doc) <= 32:
+              sys.exit("snapshot is not a flat object of 1 to 32 fields")
+
+          key_ok = re.compile(r"[a-z][a-z0-9_]{0,39}")
+          # Letters, digits, spaces, the Credits sign and the punctuation of amounts, dates,
+          # chain names and hashes. No quotes, angle brackets, ampersands, slashes or controls.
+          text_ok = re.compile(r"[A-Za-z0-9 ∀.,:+_-]{0,128}")
+          for key, value in doc.items():
+              if not key_ok.fullmatch(key):
+                  sys.exit(f"snapshot field name {key!r} is not a plain name")
+              if isinstance(value, bool):
+                  continue
+              if isinstance(value, int):
+                  if not 0 <= value < 2**64:
+                      sys.exit(f"snapshot field {key} is out of range")
+              elif isinstance(value, str):
+                  if not text_ok.fullmatch(value):
+                      sys.exit(f"snapshot field {key} is not short plain text")
+              else:
+                  sys.exit(f"snapshot field {key} is not a number, a boolean or a string")
+
+          root = doc.get("canonical_state_root")
+          if not isinstance(root, str) or not re.fullmatch(r"[0-9a-f]{64}|offline", root):
+              sys.exit("canonical_state_root is neither a hash nor 'offline'")
+          for name in ("generated_unix", "epoch", "finalized_tx_count"):
+              if isinstance(doc.get(name), bool) or not isinstance(doc.get(name), int):
+                  sys.exit(f"{name} is missing or not a number")
+          for name in ("network_online", "consensus_synced"):
+              if not isinstance(doc.get(name), bool):
+                  sys.exit(f"{name} is missing or not a boolean")
+          print(f"snapshot ok: {len(raw)} bytes, {len(doc)} fields")
+          PY
+
       - name: Publish to the explorer-data branch
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOKEN: ${{ github.token }}
         run: |
           mkdir publish
-          cp explorer.json publish/
+          cp incoming/explorer.json publish/
           cd publish
           git init -q -b explorer-data
           git config user.name "github-actions[bot]"
