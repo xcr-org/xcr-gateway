@@ -37,6 +37,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use xcr_consensus::NetworkProfile;
 use xcr_crypto::domain_hash;
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
@@ -141,6 +142,21 @@ impl CounterChain {
     }
 }
 
+/// Whether `swaps/CreditAtomicSwap.sol` has had its independent audit. Until it has, the project
+/// deploys it nowhere and a Mainnet gateway starts no swap that needs it: only Bitcoin, Lightning
+/// and Litecoin swaps, which use script HTLCs. The same rule as xcr-core's
+/// `EVM_SWAP_CONTRACT_AUDITED` (`docs/BITCOIN_ETHEREUM_XRP.md` section 5).
+pub(super) const EVM_SWAP_CONTRACT_AUDITED: bool = false;
+
+/// Why a Mainnet gateway refuses to start a swap against an EVM chain.
+pub(super) const EVM_SWAPS_CLOSED_ON_MAINNET: &str = "Swaps against Ethereum and other EVM chains open on Mainnet after the swap contract's independent audit; Bitcoin, Lightning and Litecoin swaps are open";
+
+/// Whether the gateway may start a swap against `counter` on `network`. Practice networks
+/// allow every chain so the contract keeps being exercised.
+pub(super) fn swap_open_on(network: NetworkProfile, counter: CounterChain) -> bool {
+    network != NetworkProfile::Mainnet || EVM_SWAP_CONTRACT_AUDITED || counter == CounterChain::Utxo
+}
+
 /// The deadlines of a swap the gateway starts at `now_unix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SwapSchedule {
@@ -208,6 +224,9 @@ impl LiveWalletGateway {
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"ok":false,"error":"Unlock wallet first"}"#.to_owned();
         };
+        if !swap_open_on(self.network, CounterChain::of_asset(asset)) {
+            return format!(r#"{{"ok":false,"error":"{EVM_SWAPS_CLOSED_ON_MAINNET}"}}"#);
+        }
         let Some(recipient) = self.resolve_pocket_target(to_str) else {
             return r#"{"ok":false,"error":"Unknown or unresolvable recipient handle/address"}"#
                 .to_owned();
@@ -568,6 +587,24 @@ mod tests {
     }
 
     /// The contract's own notes must tell the same story as the code above.
+    #[test]
+    fn evm_swaps_stay_closed_on_mainnet_until_the_contract_is_audited() {
+        for asset in ["BTC", "BTC-LN", "LTC"] {
+            assert!(swap_open_on(
+                NetworkProfile::Mainnet,
+                CounterChain::of_asset(asset)
+            ));
+        }
+        for asset in ["ETH", "USDC-ERC20", "USDC-BASE", "ETH-ARB", "XRP"] {
+            let counter = CounterChain::of_asset(asset);
+            assert!(!swap_open_on(NetworkProfile::Mainnet, counter), "{asset}");
+            assert!(
+                swap_open_on(NetworkProfile::TestnetBeta, counter),
+                "{asset}"
+            );
+        }
+    }
+
     #[test]
     fn the_swap_contract_documents_the_same_order_of_deadlines() {
         let sol = include_str!("../../../../swaps/CreditAtomicSwap.sol");
