@@ -42,15 +42,16 @@ pub mod live_wallet;
 pub mod merchant;
 pub mod micropass;
 pub mod relay;
+mod server;
 mod standalone;
 pub mod ui;
 pub mod webhook;
 
-pub(crate) use http::{
-    HttpReadOutcome, check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode,
-    query_param, read_http_request, write_http_response,
-};
 pub use http::{HttpResponseStream, http_exchange, http_request, http_request_with_token};
+pub(crate) use http::{
+    check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode, query_param,
+    write_http_response,
+};
 pub use standalone::serve_gateway;
 
 /// `GET /api/backup` used to answer with the recovery words; now it only says how to ask.

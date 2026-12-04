@@ -25,8 +25,9 @@ use xcr_types::Amount;
 use xcr_zk::{StateInclusionProof, StateLeaf};
 
 use crate::jsonrpc::handle_jsonrpc_post;
+use crate::server::{Incoming, Intake};
 use crate::webhook::EMBED_CHECKOUT_JS;
-use crate::{json_escape, percent_decode, query_param, read_http_request, write_http_response};
+use crate::{json_escape, percent_decode, query_param};
 
 struct NodeSample {
     endpoint: SocketAddr,
@@ -345,23 +346,13 @@ pub fn serve_explorer_for_network(
 ) -> io::Result<()> {
     let mut cached_snapshot: Option<(Instant, String)> = None;
 
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-        let req = match read_http_request(&mut stream, 32_768) {
-            crate::HttpReadOutcome::Empty => continue,
-            crate::HttpReadOutcome::Reject(status, why) => {
-                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-                write_http_response(&mut stream, status, "application/json", "", body.as_bytes());
-                continue;
-            }
-            crate::HttpReadOutcome::Request(s) => s,
-        };
+    let intake = Intake::start(listener, 32_768)?;
+    loop {
+        let Incoming {
+            request: req,
+            mut conn,
+            ..
+        } = intake.next();
         let first_line = req.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
@@ -501,15 +492,13 @@ pub fn serve_explorer_for_network(
             ),
         };
 
-        write_http_response(
-            &mut stream,
+        conn.respond(
             status,
             content_type,
             "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n",
             body.as_bytes(),
         );
     }
-    Ok(())
 }
 
 const EXPLORER_HTML: &str = r#"<!DOCTYPE html>

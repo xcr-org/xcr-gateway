@@ -30,11 +30,9 @@ use self::request::{body_string_param, body_u8_param, parse_amount_or_chips, req
 use self::unlock_limiter::UnlockRateLimiter;
 use crate::http_guard::Endpoint;
 use crate::jsonrpc::handle_jsonrpc_post;
+use crate::server::{Incoming, Intake};
 use crate::webhook::EMBED_CHECKOUT_JS;
-use crate::{
-    check_csrf_request_allowed, http_guard, json_escape, percent_decode, query_param,
-    write_http_response,
-};
+use crate::{check_csrf_request_allowed, http_guard, json_escape, percent_decode, query_param};
 
 mod checkout;
 mod instruments;
@@ -225,23 +223,13 @@ pub fn serve_live_wallet_gateway_with_options(
     crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
     gw.record_stream_income();
+    let intake = Intake::start(listener, 32_768)?;
     loop {
-        let Ok((mut stream, peer_addr)) = listener.accept() else {
-            continue;
-        };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-        let req_text = match crate::read_http_request(&mut stream, 32_768) {
-            crate::HttpReadOutcome::Empty => continue,
-            crate::HttpReadOutcome::Reject(status, why) => {
-                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-                write_http_response(&mut stream, status, "application/json", "", body.as_bytes());
-                continue;
-            }
-            crate::HttpReadOutcome::Request(s) => s,
-        };
+        let Incoming {
+            request: req_text,
+            peer: peer_addr,
+            mut conn,
+        } = intake.next();
         gw.record_stream_income();
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
@@ -256,8 +244,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 http_guard::refuse_wallet_request_from(&req_text, Some(peer_addr.ip()))
         {
             let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-            write_http_response(
-                &mut stream,
+            conn.respond(
                 "403 Forbidden",
                 "application/json",
                 &extra_hdrs,
@@ -270,8 +257,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 http_guard::refuse_popup_request_from(&req_text, Some(peer_addr.ip()))
         {
             let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-            write_http_response(
-                &mut stream,
+            conn.respond(
                 "403 Forbidden",
                 "application/json",
                 http_guard::response_headers(Endpoint::Wallet),
@@ -286,13 +272,7 @@ pub fn serve_live_wallet_gateway_with_options(
             if let Some((status, json)) =
                 crate::relay::handle(&relay_desk, method, path, query, body)
             {
-                write_http_response(
-                    &mut stream,
-                    status,
-                    "application/json",
-                    &extra_hdrs,
-                    json.as_bytes(),
-                );
+                conn.respond(status, "application/json", &extra_hdrs, json.as_bytes());
                 continue;
             }
         }
@@ -313,8 +293,7 @@ pub fn serve_live_wallet_gateway_with_options(
             && !check_csrf_request_allowed(&req_text, &gw.csrf_token)
         {
             let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
-            write_http_response(
-                &mut stream,
+            conn.respond(
                 "403 Forbidden",
                 "application/json",
                 &extra_hdrs,
@@ -1073,9 +1052,9 @@ pub fn serve_live_wallet_gateway_with_options(
             }
             // Metered streams paid by channel vouchers (crate::agent_stream).
             //
-            // The stream itself is the one answer that is not written whole: its socket goes to
-            // a thread that passes the upstream on as vouchers pay for it, while this loop keeps
-            // serving (the vouchers arrive here, at `/api/402/stream/voucher`).
+            // The stream itself is the one answer that is not written whole: the connection's own
+            // thread (`crate::server`) passes the upstream on as vouchers pay for it, while this
+            // loop keeps serving (the vouchers arrive here, at `/api/402/stream/voucher`).
             ("GET", "/api/402/stream") | ("POST", "/api/402/stream") => {
                 let session = query_param(query, "session")
                     .map(percent_decode)
@@ -1105,7 +1084,7 @@ pub fn serve_live_wallet_gateway_with_options(
                                 .as_bytes()
                                 .to_vec();
                             let headers = extra_hdrs.into_owned();
-                            std::thread::spawn(move || {
+                            conn.take_over(move |stream| {
                                 crate::agent_stream::serve_stream(
                                     &hub,
                                     &session,
@@ -1188,13 +1167,7 @@ pub fn serve_live_wallet_gateway_with_options(
             ),
         };
 
-        write_http_response(
-            &mut stream,
-            status,
-            content_type,
-            &extra_hdrs,
-            body.as_bytes(),
-        );
+        conn.respond(status, content_type, &extra_hdrs, body.as_bytes());
 
         if should_shutdown {
             return Ok(());

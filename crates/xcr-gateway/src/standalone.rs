@@ -22,10 +22,10 @@ use xcr_zk::{AssociationTree, BlindedCommitment};
 
 use crate::BACKUP_NEEDS_POST;
 use crate::http::{
-    HttpReadOutcome, check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode,
-    query_param, read_http_request, write_http_response,
+    check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode, query_param,
 };
 use crate::http_guard::{self, Endpoint};
+use crate::server::{Incoming, Intake};
 use crate::ui::WALLET_AND_POS_HTML;
 
 struct GatewayRuntime {
@@ -44,23 +44,13 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
     let csrf_token = generate_csrf_token();
     let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
 
+    let intake = Intake::start(listener, 16_384)?;
     loop {
-        let (mut stream, peer_addr) = match listener.accept() {
-            Ok(pair) => pair,
-            Err(_) => continue,
-        };
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-        let req_text = match read_http_request(&mut stream, 16_384) {
-            HttpReadOutcome::Empty => continue,
-            HttpReadOutcome::Reject(status, why) => {
-                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-                write_http_response(&mut stream, status, "application/json", "", body.as_bytes());
-                continue;
-            }
-            HttpReadOutcome::Request(s) => s,
-        };
+        let Incoming {
+            request: req_text,
+            peer: peer_addr,
+            mut conn,
+        } = intake.next();
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
@@ -74,8 +64,7 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
                 http_guard::refuse_wallet_request_from(&req_text, Some(peer_addr.ip()))
         {
             let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-            write_http_response(
-                &mut stream,
+            conn.respond(
                 "403 Forbidden",
                 "application/json",
                 extra_hdrs,
@@ -88,8 +77,7 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
             && !check_csrf_request_allowed(&req_text, &csrf_token)
         {
             let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
-            write_http_response(
-                &mut stream,
+            conn.respond(
                 "403 Forbidden",
                 "application/json",
                 extra_hdrs,
@@ -276,13 +264,7 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
             ),
         };
 
-        write_http_response(
-            &mut stream,
-            status,
-            content_type,
-            extra_hdrs,
-            body.as_bytes(),
-        );
+        conn.respond(status, content_type, extra_hdrs, body.as_bytes());
 
         if should_shutdown {
             return Ok(());
@@ -401,6 +383,52 @@ mod tests {
         assert!(shop.contains("Access-Control-Allow-Origin: *"), "{shop}");
 
         let _ = http_request_with_token(addr, "POST", "/api/shutdown", csrf).unwrap();
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_connections_do_not_hold_up_the_gateway() {
+        let mut dir = env::temp_dir();
+        dir.push(format!("xcr_gateway_stall_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_dir = dir.clone();
+        let handle = thread::spawn(move || serve_gateway(listener, &srv_dir).unwrap());
+
+        let (_, html) = http_request(addr, "GET", "/").unwrap();
+        let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
+        let csrf = html[tok_idx..tok_idx + 32].to_owned();
+
+        // Clients that connect and never finish their request. Read one after another on the
+        // gateway's own thread, each of these held it for the full read timeout.
+        let stalled: Vec<TcpStream> = (0..6)
+            .map(|i| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                if i % 2 == 0 {
+                    s.write_all(b"GET /api/checkout-status HTTP/1.1\r\nHost: x")
+                        .unwrap();
+                }
+                s
+            })
+            .collect();
+        thread::sleep(std::time::Duration::from_millis(100));
+
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let (code, body) = http_request(addr, "GET", "/api/checkout-status").unwrap();
+            assert_eq!((code, body.as_str()), (200, r#"{"paid":false}"#));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        drop(stalled);
+
+        let _ = http_request_with_token(addr, "POST", "/api/shutdown", &csrf).unwrap();
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

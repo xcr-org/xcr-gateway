@@ -729,17 +729,21 @@ pub(crate) enum HttpReadOutcome {
     Reject(&'static str, &'static str),
 }
 
-/// Reads one complete HTTP/1.1 request (the head, then the whole `Content-Length` body across
-/// split TCP segments, including `Expect: 100-continue` clients such as `curl` and `.NET
-/// HttpClient`) of at most `max_bytes`, within [`HEADER_DEADLINE`] and [`REQUEST_DEADLINE`].
-///
-/// The head is checked by [`parse_request_head`]. Bytes after the body are discarded.
+/// [`read_http_request_within`] with the gateway's deadlines ([`HEADER_DEADLINE`],
+/// [`REQUEST_DEADLINE`]).
+#[cfg(test)]
 pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> HttpReadOutcome {
     read_http_request_within(stream, max_bytes, HEADER_DEADLINE, REQUEST_DEADLINE)
 }
 
-/// [`read_http_request`] with its two deadlines given. Both run from the call, however the bytes
-/// are spaced: a client that sends one byte at a time gets no extra time for it.
+/// Reads one complete HTTP/1.1 request (the head, then the whole `Content-Length` body across
+/// split TCP segments, including `Expect: 100-continue` clients such as `curl` and `.NET
+/// HttpClient`) of at most `max_bytes`.
+///
+/// The head must be there within `header_within` and the whole request within `request_within`.
+/// Both run from the call, however the bytes are spaced: a client that sends one byte at a time
+/// gets no extra time for it. The head is checked by [`parse_request_head`]. Bytes after the
+/// body are discarded.
 pub(crate) fn read_http_request_within(
     stream: &mut TcpStream,
     max_bytes: usize,

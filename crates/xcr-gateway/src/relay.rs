@@ -29,7 +29,8 @@ use xcr_cli::offline::{RelayOutcome, is_settled, read_relay_code, submit_relay};
 use xcr_sdk::text_parts::{PartCollector, PartProgress, parse_part};
 use xcr_types::Hash32;
 
-use crate::{json_escape, percent_decode, query_param, write_http_response};
+use crate::server::{Incoming, Intake};
+use crate::{json_escape, percent_decode, query_param};
 
 /// Codes being joined from parts at once; the oldest is dropped beyond this.
 const MAX_PARTIAL_CODES: usize = 512;
@@ -324,21 +325,13 @@ pub fn serve_relay(
         Some(data_dir.join("relay-queue.txt")),
     )));
     spawn_retry_thread(Arc::clone(&desk));
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let req_text = match crate::read_http_request(&mut stream, 64 * 1024) {
-            crate::HttpReadOutcome::Empty => continue,
-            crate::HttpReadOutcome::Reject(status, why) => {
-                let body = format!(r#"{{"error":"{why}"}}"#);
-                write_http_response(&mut stream, status, "application/json", "", body.as_bytes());
-                continue;
-            }
-            crate::HttpReadOutcome::Request(s) => s,
-        };
+    let intake = Intake::start(listener, 64 * 1024)?;
+    loop {
+        let Incoming {
+            request: req_text,
+            mut conn,
+            ..
+        } = intake.next();
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
@@ -349,9 +342,8 @@ pub fn serve_relay(
             "404 Not Found",
             r#"{"error":"this gateway only relays payments: POST /api/relay, GET /api/relay-status?id="}"#.to_owned(),
         ));
-        write_http_response(&mut stream, status, "application/json", "", json.as_bytes());
+        conn.respond(status, "application/json", "", json.as_bytes());
     }
-    Ok(())
 }
 
 #[cfg(test)]
