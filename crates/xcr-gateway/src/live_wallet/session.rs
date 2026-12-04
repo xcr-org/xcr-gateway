@@ -32,8 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Opening the wallet file and building the gateway around it: plain and `XCRENC01`-encrypted
-//! seeds, and the lock, unlock and encrypt requests from the wallet page.
+//! Opening the wallet file and building the gateway around it: plain seeds and passphrase-sealed
+//! wallet files (older formats are moved to the current two-slot file when they open), and the
+//! lock, unlock and encrypt requests from the wallet page.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -41,15 +42,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use std::{fs, io};
 
+use xcr_cli::duress_pin::{read_wallet_file, unlock_and_pair};
+use xcr_cli::open_wallet_file;
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{StealthKeypair, domain_hash};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
-    KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, is_encrypted_wallet_bytes,
-    open_wallet_bytes, seal_paired_wallet,
+    PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, is_encrypted_wallet_bytes, seal_paired_wallet,
 };
-use xcr_types::{Address, Amount, Hash32, VaultState};
-use xcr_zk::{AssociationTree, BlindedCommitment};
+use xcr_types::{Address, Amount, DEFAULT_POCKET_DAILY_LIMIT, Hash32, VaultState};
 
 use super::unlock_limiter::UnlockRateLimiter;
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
@@ -67,9 +68,11 @@ impl LiveWalletGateway {
         let csrf_token = generate_csrf_token();
         let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
         if wallet_path.exists() {
-            let raw = fs::read(wallet_path)?;
+            // A file a newer version of Credits wrote is refused and left as it is.
+            let raw = read_wallet_file(wallet_path)?;
             let encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
-            match open_wallet_bytes(&raw, initial_password) {
+            let password = initial_password.filter(|p| !p.is_empty());
+            match open_wallet_on_disk(wallet_path, &raw, password) {
                 Ok(seed) => Self::from_unlocked(
                     wallet_path.to_path_buf(),
                     seed,
@@ -80,7 +83,7 @@ impl LiveWalletGateway {
                     csrf_token,
                     rendered_wallet_html,
                 ),
-                Err(KeystoreError::PasswordRequired) => Ok(Self {
+                Err(_) if encrypted_on_disk && password.is_none() => Ok(Self {
                     wallet_path: wallet_path.to_path_buf(),
                     unlocked_seed: None,
                     encrypted_on_disk: true,
@@ -91,8 +94,6 @@ impl LiveWalletGateway {
                     network_label,
                     network,
                     vault: VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO),
-                    clean_tree: AssociationTree::new(4),
-                    clean_note: BlindedCommitment::commit(Amount::ZERO, &[0u8; 32]),
                     csrf_token,
                     rendered_wallet_html,
                     scanned_non_mine: HashSet::new(),
@@ -120,10 +121,7 @@ impl LiveWalletGateway {
                     stream_hub: None,
                     micropass: super::micropass::MicropassSession::new(),
                 }),
-                Err(e) => Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    e.to_string(),
-                )),
+                Err(e) => Err(e),
             }
         } else {
             if let Some(parent) = wallet_path.parent()
@@ -190,13 +188,24 @@ impl LiveWalletGateway {
             },
             LIVE_RPC_TIMEOUT,
         ) {
+            // Signed by the Pocket's own key for this network, with the protocol's default
+            // daily limit, as `xcr-cli init` registers a new wallet.
+            let grant_from_miner = Amount::from_credits(20).unwrap();
+            let daily_limit = DEFAULT_POCKET_DAILY_LIMIT;
+            let (address, public_key, signature) = xcr_sdk::sign_pocket_registration(
+                &seed.chain_domain(),
+                sb,
+                daily_limit,
+                grant_from_miner,
+            );
             let _ = rpc_call(
                 node_addr,
                 &NodeRpcRequest::RegisterPocket {
-                    address: pocket_addr,
-                    public_key: pocket_kp.public_key(),
-                    grant_from_miner: Amount::from_credits(20).unwrap(),
-                    daily_limit: Amount::from_credits(25).unwrap(),
+                    address,
+                    public_key,
+                    grant_from_miner,
+                    daily_limit,
+                    signature,
                 },
                 LIVE_RPC_TIMEOUT,
             );
@@ -209,9 +218,6 @@ impl LiveWalletGateway {
             2,
             domain_hash("XCR.GW.LIVE_VAULT.V1", &[sb]),
         );
-        let mut clean_tree = AssociationTree::new(4);
-        let clean_note = BlindedCommitment::commit(Amount::from_credits(25).unwrap(), sb);
-        clean_tree.set_clean_leaf(0, clean_note);
 
         let http402_gate =
             crate::agent_pay::Http402Gate::new(stealth_meta.to_uri(), network.chain_id());
@@ -246,8 +252,6 @@ impl LiveWalletGateway {
             network_label,
             network,
             vault,
-            clean_tree,
-            clean_note,
             csrf_token,
             rendered_wallet_html,
             scanned_non_mine: HashSet::new(),
@@ -315,13 +319,25 @@ impl LiveWalletGateway {
                 ),
             }
         } else {
-            let Ok(raw) = fs::read(&self.wallet_path) else {
-                return (
-                    "404 Not Found",
-                    r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
-                );
+            let raw = match read_wallet_file(&self.wallet_path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return (
+                        "404 Not Found",
+                        r#"{"ok":false,"error":"wallet file missing"}"#.to_owned(),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        "500 Internal Server Error",
+                        format!(
+                            r#"{{"ok":false,"error":"{}"}}"#,
+                            json_escape(&e.to_string())
+                        ),
+                    );
+                }
             };
-            match open_wallet_bytes(&raw, Some(password)) {
+            match open_wallet_on_disk(&self.wallet_path, &raw, Some(password)) {
                 Ok(seed) => {
                     match Self::from_unlocked(
                         self.wallet_path.clone(),
@@ -359,7 +375,7 @@ impl LiveWalletGateway {
                         ),
                     }
                 }
-                Err(e) => {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     self.unlock_limiter.record_failure(peer_ip, now);
                     (
                         "403 Forbidden",
@@ -369,8 +385,35 @@ impl LiveWalletGateway {
                         ),
                     )
                 }
+                // Not a wrong passphrase (a file a newer version wrote, or one that can't be
+                // rewritten): no failed attempt is counted.
+                Err(e) => (
+                    "500 Internal Server Error",
+                    format!(
+                        r#"{{"ok":false,"error":"{}"}}"#,
+                        json_escape(&e.to_string())
+                    ),
+                ),
             }
         }
+    }
+}
+
+/// Opens the wallet file at `path`, whose bytes `raw` were just read, the way `xcr-cli` and the
+/// apps do. An encrypted file opens with `password` ([`unlock_and_pair`]): an older format
+/// (such as a one-slot `XCRENC03` file earlier gateways wrote) is written again as the current
+/// two-slot file once it has opened, and the old file is kept beside it as `<name>.v<old>.bak`
+/// (owner-only) until the next open in the current format. A plain `XCRSEED1` file opens as it
+/// is. A wrong passphrase is [`io::ErrorKind::PermissionDenied`]; a file a newer version wrote
+/// is refused and left as it is.
+pub(super) fn open_wallet_on_disk(
+    path: &Path,
+    raw: &[u8],
+    password: Option<&str>,
+) -> io::Result<ZeroizingSeed> {
+    match password {
+        Some(pw) if is_encrypted_wallet_bytes(raw) => unlock_and_pair(path, pw).map(|o| o.seed),
+        _ => open_wallet_file(path).map(|o| o.seed),
     }
 }
 
@@ -392,10 +435,11 @@ pub(super) fn seal_wallet(seed: &[u8; 32], passphrase: &str) -> io::Result<Vec<u
 }
 
 /// Writes a wallet file so that a crash never leaves half of one and no other user can read
-/// it: an owner-only temporary file, `fsync`, then a rename over `path`
-/// (`operator::write_owner_only`).
+/// it, on Unix or Windows: an owner-only temporary file, `fsync`, then a rename over `path`
+/// and a sync of its folder. A wallet file a newer version of Credits wrote is never replaced
+/// (`xcr_cli::duress_pin::write_wallet_file`, the same write `xcr-cli` and the apps use).
 pub(super) fn write_wallet_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    crate::operator::write_owner_only(path, bytes)
+    xcr_cli::duress_pin::write_wallet_file(path, bytes)
 }
 
 /// Before a recovery replaces the wallet file at `path` with a different wallet, copies the

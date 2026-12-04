@@ -466,4 +466,54 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
     }
+
+    /// A one-slot `XCRENC03` file, as earlier gateways wrote, still opens with its passphrase,
+    /// at start-up or from the locked page, and is then written again as the current two-slot
+    /// file, the old file kept beside it until the next open in the current format.
+    #[test]
+    fn an_xcrenc03_wallet_opens_and_is_rewritten_sealed() {
+        let pass = "an older passphrase";
+        let seed = xcr_sdk::new_master_seed();
+        let legacy = xcr_sdk::seal_legacy_xcrenc03(&seed, pass, [7; 16], 1).unwrap();
+        let migrated_backups = |dir: &std::path::Path| -> usize {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("shop.wallet.v") && name.ends_with(".bak")
+                })
+                .count()
+        };
+        for at_start in [true, false] {
+            let dir = scratch(if at_start {
+                "enc03-start"
+            } else {
+                "enc03-page"
+            });
+            let path = dir.join("shop.wallet");
+            write_wallet_file(&path, &legacy).unwrap();
+            let gw = if at_start {
+                open(&path, Some(pass))
+            } else {
+                let mut gw = open(&path, None);
+                assert!(gw.unlocked_seed.is_none(), "an encrypted file opens locked");
+                let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                let (status, body) = gw.handle_unlock_or_encrypt(peer, pass);
+                assert_eq!(status, "200 OK", "{body}");
+                gw
+            };
+            assert_eq!(gw.unlocked_seed.as_ref().unwrap().master(), &seed);
+            let now = fs::read(&path).unwrap();
+            assert!(xcr_sdk::is_paired_wallet_bytes(&now), "rewritten sealed");
+            assert!(!xcr_sdk::keystore_needs_upgrade(&now));
+            assert_eq!(migrated_backups(&dir), 1);
+            // The new file opens with the same passphrase, and that open drops the backup.
+            drop(gw);
+            let gw = open(&path, Some(pass));
+            assert_eq!(gw.unlocked_seed.as_ref().unwrap().master(), &seed);
+            assert_eq!(migrated_backups(&dir), 0);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }

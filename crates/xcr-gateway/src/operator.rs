@@ -41,7 +41,8 @@
 //! owner. So every request on the wallet listener must also prove it is the operator's:
 //!
 //! - At startup the gateway writes a fresh random **operator token** to a file only the user
-//!   who runs the gateway can read ([`OperatorToken::issue`], mode `0600` on Unix): beside the
+//!   who runs the gateway can read ([`OperatorToken::issue`], `xcr_sdk::owner_only`: mode
+//!   `0600` on Unix, a protected owner-only access-control list on Windows): beside the
 //!   wallet file for the live gateway ([`token_path_for_wallet`]) and in `--data-dir` for the
 //!   standalone one ([`token_path_for_data_dir`]). A new token replaces the old one at every
 //!   start.
@@ -57,8 +58,8 @@
 //! particular the wallet page, and so its CSRF token, is served only to the operator.
 
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,6 +68,7 @@ use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, os_random_32};
+use xcr_sdk::owner_only::{read_owner_only_file, write_owner_only_file};
 use xcr_types::Hash32;
 
 /// Name of the token file in the standalone gateway's `--data-dir`.
@@ -155,11 +157,12 @@ impl std::fmt::Debug for OperatorToken {
 
 impl OperatorToken {
     /// Makes a new token and writes it to `path`, replacing any earlier one. The file is
-    /// readable and writable by its owner only (mode `0600` on Unix), and is written under a
-    /// temporary name first, so a reader never sees half a token.
+    /// private to the user running the gateway from the moment it exists (mode `0600` on Unix,
+    /// a protected owner-only access-control list on Windows) and is written under a temporary
+    /// name first, so a reader never sees half a token ([`write_owner_only_file`]).
     pub fn issue(path: &Path) -> io::Result<Self> {
         let token = Self(Hash32(os_random_32()).to_hex(), None);
-        write_owner_only(path, format!("{}\n", token.0).as_bytes())?;
+        write_owner_only_file(path, format!("{}\n", token.0).as_bytes())?;
         Ok(token)
     }
 
@@ -183,7 +186,7 @@ impl OperatorToken {
         let page = format!(
             "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><title>Credits wallet</title><script>location.replace({url:?});</script><p>Opening the wallet&hellip;</p>\n"
         );
-        write_owner_only(path, page.as_bytes())?;
+        write_owner_only_file(path, page.as_bytes())?;
         let expiring = Arc::clone(&login);
         let _ = std::thread::Builder::new()
             .name("xcr-login-launcher".into())
@@ -202,9 +205,12 @@ impl OperatorToken {
         self.1.as_ref().is_some_and(|l| l.redeem(presented))
     }
 
-    /// Reads the token a running gateway wrote to `path` (for scripts and tests).
+    /// Reads the token a running gateway wrote to `path` (for scripts and tests). A file that
+    /// is not private to this user is refused ([`read_owner_only_file`]): a token others could
+    /// read may already be theirs.
     pub fn read(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+        let raw = read_owner_only_file(path)?;
+        let text = String::from_utf8_lossy(&raw);
         let t = text.trim();
         if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
             Ok(Self(t.to_owned(), None))
@@ -243,37 +249,6 @@ pub fn operator_request(
 ) -> io::Result<(u16, String)> {
     let auth = format!("Authorization: Bearer {}\r\n{headers}", token.as_str());
     crate::http_exchange(addr, method, target, &auth, body).map(|(code, _, body)| (code, body))
-}
-
-/// Writes `contents` to `path`, replacing it, as a file only its owner can read or write
-/// (mode `0600` on Unix; on other systems the file takes the folder's permissions). It is
-/// written under a temporary name first, so a reader never sees half of it.
-pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(format!(".{}.tmp", &Hash32(os_random_32()).to_hex()[..16]));
-    let tmp = PathBuf::from(tmp_name);
-    let written = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
 }
 
 /// The token in `Authorization: Bearer <token>`, if the request has one.
@@ -562,9 +537,20 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         }
+        // Private on Windows too: a protected access-control list naming only this user.
+        assert!(xcr_sdk::owner_only::is_owner_only(&path));
         let b = OperatorToken::issue(&path).unwrap();
         assert_ne!(a, b);
         assert_eq!(OperatorToken::read(&path).unwrap(), b);
+        // A token others could read may already be theirs: it is refused.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let err = OperatorToken::read(&path).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         // No temporary file is left behind, and the token never shows in debug output.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert!(!format!("{b:?}").contains(b.as_str()));
