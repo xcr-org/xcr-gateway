@@ -51,10 +51,17 @@
 //! dropped by its own thread and never reaches the gateway.
 //!
 //! The number of connections open at once is limited ([`IntakeLimits`]), in all and for each
-//! remote address, so the threads cannot be used up either. A connection over the limit is
-//! answered `503` at once and closed.
+//! remote address, so the threads cannot be used up either. A connection from an address that
+//! already has its share is answered `503` at once and closed.
+//!
+//! The per-address share cannot protect a gateway behind a reverse proxy, where every connection
+//! comes from this computer. So when a listener is full, a new connection takes the slot of the
+//! one that has waited longest for its request to arrive ([`Slots::acquire`]): that one is closed
+//! and its thread ends. Holding slots then costs a client a whole request every time, instead of
+//! a connection that says nothing; only when every slot holds a complete request (being answered
+//! or streamed) is a new connection answered `503`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,12 +224,34 @@ struct Slots {
 struct SlotCounts {
     total: usize,
     per_remote_ip: HashMap<IpAddr, usize>,
+    /// The connections still waiting for their request, oldest first, with their remote
+    /// address: the ones a full listener may close to make room.
+    reading: VecDeque<(u64, Option<IpAddr>, TcpStream)>,
+    /// Connections closed to make room, no longer counted; their permits are still held by
+    /// threads that are about to end.
+    evicted: HashSet<u64>,
+    next_id: u64,
+}
+
+impl SlotCounts {
+    fn release(&mut self, remote_ip: Option<IpAddr>) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(ip) = remote_ip
+            && let Some(n) = self.per_remote_ip.get_mut(&ip)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_remote_ip.remove(&ip);
+            }
+        }
+    }
 }
 
 /// One counted connection; dropping it frees the slot.
 struct Permit {
     slots: Arc<Slots>,
     remote_ip: Option<IpAddr>,
+    id: u64,
 }
 
 impl Slots {
@@ -235,24 +264,42 @@ impl Slots {
         })
     }
 
-    fn acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<Permit> {
+    /// A slot for a new connection from `peer_ip`, whose socket is `stream`, or `None` to turn
+    /// it away.
+    ///
+    /// A remote address that already has its share is turned away. When the listener as a
+    /// whole is full, the connection that has waited longest for its request is closed and this
+    /// one takes its slot; only when no connection is still waiting for its request is this one
+    /// turned away.
+    fn acquire(self: &Arc<Self>, peer_ip: IpAddr, stream: Option<&TcpStream>) -> Option<Permit> {
         let ip = peer_ip.to_canonical();
         let remote_ip = (!ip.is_loopback()).then_some(ip);
         let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if c.total >= self.max {
+        if let Some(ip) = remote_ip
+            && c.per_remote_ip.get(&ip).copied().unwrap_or(0) >= self.max_per_remote_ip
+        {
             return None;
         }
+        if c.total >= self.max {
+            let (oldest, oldest_ip, socket) = c.reading.pop_front()?;
+            // Its thread's read fails at once, and the thread ends.
+            let _ = socket.shutdown(Shutdown::Both);
+            c.release(oldest_ip);
+            c.evicted.insert(oldest);
+        }
         if let Some(ip) = remote_ip {
-            let n = c.per_remote_ip.entry(ip).or_insert(0);
-            if *n >= self.max_per_remote_ip {
-                return None;
-            }
-            *n += 1;
+            *c.per_remote_ip.entry(ip).or_insert(0) += 1;
         }
         c.total += 1;
+        let id = c.next_id;
+        c.next_id = c.next_id.wrapping_add(1);
+        if let Some(socket) = stream.and_then(|s| s.try_clone().ok()) {
+            c.reading.push_back((id, remote_ip, socket));
+        }
         Some(Permit {
             slots: Arc::clone(self),
             remote_ip,
+            id,
         })
     }
 
@@ -271,17 +318,30 @@ impl Slots {
     }
 }
 
+impl Permit {
+    /// Marks the connection's request as read in full (or refused): it can no longer be closed
+    /// to make room. `false` if it was closed to make room already; then nothing more may be
+    /// done with it, so a request that arrived just as it was closed never reaches the gateway.
+    fn request_read(&self) -> bool {
+        let mut c = self.slots.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if c.evicted.contains(&self.id) {
+            return false;
+        }
+        if let Some(at) = c.reading.iter().position(|(id, ..)| *id == self.id) {
+            c.reading.remove(at);
+        }
+        true
+    }
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut c = self.slots.counts.lock().unwrap_or_else(|e| e.into_inner());
-        c.total = c.total.saturating_sub(1);
-        if let Some(ip) = self.remote_ip
-            && let Some(n) = c.per_remote_ip.get_mut(&ip)
-        {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                c.per_remote_ip.remove(&ip);
+        if !c.evicted.remove(&self.id) {
+            if let Some(at) = c.reading.iter().position(|(id, ..)| *id == self.id) {
+                c.reading.remove(at);
             }
+            c.release(self.remote_ip);
         }
         self.slots.changed.notify_all();
     }
@@ -566,7 +626,7 @@ fn accept_loop(
             continue;
         };
         turned_away.forget_expired();
-        let Some(permit) = slots.acquire(peer.ip()) else {
+        let Some(permit) = slots.acquire(peer.ip(), Some(&stream)) else {
             // A few bytes into an empty send buffer: this cannot wait.
             let _ = stream.set_nonblocking(true);
             let _ = stream.write(&busy_response());
@@ -577,10 +637,7 @@ fn accept_loop(
         // If no thread can be started the connection is dropped, and its slot with it.
         let _ = thread::Builder::new()
             .name("xcr-http-conn".into())
-            .spawn(move || {
-                let _permit = permit;
-                serve_connection(stream, peer, surface, limits, &queue);
-            });
+            .spawn(move || serve_connection(stream, peer, surface, limits, &queue, &permit));
     }
 }
 
@@ -591,15 +648,21 @@ fn serve_connection(
     surface: Surface,
     limits: IntakeLimits,
     queue: &Queue,
+    permit: &Permit,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let request = match read_http_request_within(
+    let outcome = read_http_request_within(
         &mut stream,
         limits.max_request_bytes,
         limits.header_within,
         limits.request_within,
-    ) {
+    );
+    // Closed to make room for a newer connection while it was being read.
+    if !permit.request_read() {
+        return;
+    }
+    let request = match outcome {
         HttpReadOutcome::Empty => return,
         HttpReadOutcome::Reject(status, why) => {
             let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
@@ -766,16 +829,61 @@ mod tests {
     }
 
     #[test]
-    fn connections_over_the_limit_are_turned_away_at_once() {
+    fn a_full_listener_makes_room_by_closing_the_connection_that_waited_longest() {
+        // Behind a reverse proxy every connection comes from this computer, so no per-address
+        // share applies: connections that say nothing must not be able to hold every slot.
         let (addr, gateway) = echo_gateway(IntakeLimits {
             max_connections: 3,
             header_within: Duration::from_secs(3),
             request_within: Duration::from_secs(3),
             ..limits()
         });
-        // Three connections that sit there, holding every slot.
-        let holders: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut holders: Vec<TcpStream> = Vec::new();
+        for _ in 0..3 {
+            holders.push(TcpStream::connect(addr).unwrap());
+            thread::sleep(MS(30));
+        }
         thread::sleep(MS(100));
+        for i in 0..5 {
+            let t = Instant::now();
+            let answer = get(addr, &format!("/served-{i}"));
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+            assert!(t.elapsed() < MS(500), "{:?}", t.elapsed());
+        }
+        // The silent ones were closed, oldest first, without an answer.
+        for mut h in holders {
+            let _ = h.set_read_timeout(Some(MS(500)));
+            let mut out = String::new();
+            let _ = h.read_to_string(&mut out);
+            assert_eq!(out, "");
+        }
+        assert!(get(addr, "/stop").starts_with("HTTP/1.1 200 OK"));
+        gateway.join().unwrap();
+    }
+
+    #[test]
+    fn connections_over_the_limit_are_turned_away_when_every_slot_holds_a_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A gateway that is busy: it never takes the requests off the queue.
+        let intake = Intake::start_with(
+            listener,
+            IntakeLimits {
+                max_connections: 3,
+                ..limits()
+            },
+        )
+        .unwrap();
+        let holders: Vec<TcpStream> = (0..3)
+            .map(|i| {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(format!("GET /held-{i} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes())
+                    .unwrap();
+                s
+            })
+            .collect();
+        thread::sleep(MS(150));
+        assert_eq!(intake.open_connections(), 3);
         for _ in 0..5 {
             let t = Instant::now();
             let answer = get(addr, "/");
@@ -786,12 +894,43 @@ mod tests {
             assert!(answer.contains("Retry-After: 2"));
             assert!(t.elapsed() < MS(500), "{:?}", t.elapsed());
         }
-        // A slot is free again as soon as one of them leaves.
+        // The requests it holds were not closed to make room.
+        assert_eq!(intake.open_connections(), 3);
         drop(holders);
-        thread::sleep(MS(100));
-        assert!(get(addr, "/after").starts_with("HTTP/1.1 200 OK"));
-        assert!(get(addr, "/stop").starts_with("HTTP/1.1 200 OK"));
-        gateway.join().unwrap();
+        drop(intake);
+    }
+
+    #[test]
+    fn a_connection_closed_to_make_room_never_reaches_the_gateway() {
+        let slots = Slots::new(&IntakeLimits {
+            max_connections: 1,
+            ..limits()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let a = TcpStream::connect(addr).unwrap();
+        let b = TcpStream::connect(addr).unwrap();
+        let first = slots
+            .acquire("127.0.0.1".parse().unwrap(), Some(&a))
+            .unwrap();
+        let second = slots
+            .acquire("127.0.0.1".parse().unwrap(), Some(&b))
+            .unwrap();
+        // The first was closed for the second and is no longer counted.
+        assert_eq!(slots.open(), 1);
+        assert!(!first.request_read());
+        drop(first);
+        assert_eq!(slots.open(), 1);
+        // The second has its request now, so it can no longer be closed to make room.
+        assert!(second.request_read());
+        let c = TcpStream::connect(addr).unwrap();
+        assert!(
+            slots
+                .acquire("127.0.0.1".parse().unwrap(), Some(&c))
+                .is_none()
+        );
+        drop(second);
+        assert_eq!(slots.open(), 0);
     }
 
     #[test]
@@ -804,24 +943,24 @@ mod tests {
         let remote: IpAddr = "203.0.113.7".parse().unwrap();
         let other: IpAddr = "203.0.113.8".parse().unwrap();
         let mapped: IpAddr = "::ffff:203.0.113.7".parse().unwrap();
-        let a = slots.acquire(remote).unwrap();
-        let _b = slots.acquire(remote).unwrap();
+        let a = slots.acquire(remote, None).unwrap();
+        let _b = slots.acquire(remote, None).unwrap();
         // A third from the same address is refused, however the address is written.
-        assert!(slots.acquire(remote).is_none());
-        assert!(slots.acquire(mapped).is_none());
+        assert!(slots.acquire(remote, None).is_none());
+        assert!(slots.acquire(mapped, None).is_none());
         // Others still get in, and so does this computer (a proxy speaks for many clients).
-        let _c = slots.acquire(other).unwrap();
+        let _c = slots.acquire(other, None).unwrap();
         let local: Vec<Permit> = (0..3)
-            .map(|_| slots.acquire("127.0.0.1".parse().unwrap()).unwrap())
+            .map(|_| slots.acquire("127.0.0.1".parse().unwrap(), None).unwrap())
             .collect();
         // Until the listener as a whole is full.
         assert_eq!(slots.open(), 6);
-        assert!(slots.acquire("127.0.0.1".parse().unwrap()).is_none());
-        assert!(slots.acquire(other).is_none());
+        assert!(slots.acquire("127.0.0.1".parse().unwrap(), None).is_none());
+        assert!(slots.acquire(other, None).is_none());
         drop(local);
         drop(a);
         assert_eq!(slots.open(), 2);
-        assert!(slots.acquire(remote).is_some());
+        assert!(slots.acquire(remote, None).is_some());
     }
 
     #[test]
