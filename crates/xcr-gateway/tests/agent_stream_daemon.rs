@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use xcr_cli::{cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::{WalletFile, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::agent_pay::{ScopedAgentPocket, ScopedAgentPolicy};
 use xcr_gateway::agent_stream::client::{
     close, fetch_challenge, open_session, post_voucher, run_paid_stream, status, wait_until_ended,
@@ -294,13 +294,22 @@ fn start_seller_of(
 fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentPocket, Address) {
     let kp = xcr_sdk::pocket_keypair(&seed);
     let address = kp.address();
+    let grant_from_miner = Amount::from_credits(20).unwrap();
+    let daily_limit = xcr_types::DEFAULT_POCKET_DAILY_LIMIT;
+    let (_, public_key, signature) = xcr_sdk::sign_pocket_registration(
+        &DEVNET.chain_domain(),
+        &seed,
+        daily_limit,
+        grant_from_miner,
+    );
     rpc_call(
         node,
         &NodeRpcRequest::RegisterPocket {
             address,
-            public_key: kp.public_key(),
-            grant_from_miner: Amount::from_credits(20).unwrap(),
-            daily_limit: Amount::from_credits(25).unwrap(),
+            public_key,
+            grant_from_miner,
+            daily_limit,
+            signature,
         },
         RPC,
     )
@@ -360,7 +369,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     let node = d.addr;
     let shop = dir.join("shop.wallet");
     let shop_seed = [0xA1; 32];
-    cli_init_wallet(&shop, shop_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop), shop_seed, node).unwrap();
     let seller = seller_address(&shop_seed);
     let gw = start_seller(&shop, node, start_upstream());
     let (mut agent, agent_addr) = funded_agent([0xA2; 32], node);
@@ -493,7 +502,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     // 4. The same flow through the MCP tools of a second gateway: the buyer's.
     let buyer_wallet = dir.join("buyer.wallet");
     let buyer_seed = [0xA3; 32];
-    cli_init_wallet(&buyer_wallet, buyer_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&buyer_wallet), buyer_seed, node).unwrap();
     let agent_seed = xcr_crypto::domain_hash(
         "XCR.GW.SCOPED_AGENT_SEED.V1",
         &[&xcr_cli::cli_keys_seed(&buyer_seed)],
@@ -669,7 +678,7 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
     let node = d.addr;
     let shop = dir.join("shop.wallet");
     let shop_seed = [0xB1; 32];
-    cli_init_wallet(&shop, shop_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop), shop_seed, node).unwrap();
     let seller = seller_address(&shop_seed);
     let gw = start_seller(&shop, node, start_upstream());
     let agent_seed = [0xB2; 32];
@@ -734,10 +743,16 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
         .open_stream_channel(&challenge, Amount::from_bits(100), now())
         .unwrap();
     let payee = Address::from_bytes(xcr_sdk::hex_decode_array::<32>(&challenge.payee).unwrap());
-    let channel_id = open.channel_id(&payee);
+    let channel_id = open.channel_id(&DEVNET.chain_domain(), &payee);
     let session = open_session(gw, &open).unwrap();
     let sign = |bits: u64| {
-        PayChanVoucher::sign_tick(&agent_seed, channel_id, Amount::from_bits(bits)).to_uri()
+        PayChanVoucher::sign_tick(
+            &DEVNET.chain_domain(),
+            &agent_seed,
+            channel_id,
+            Amount::from_bits(bits),
+        )
+        .to_uri()
     };
 
     // Vouchers the seller must refuse, each with the reason.
@@ -748,6 +763,7 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
     refused("xcrchan1_00", "malformed");
     refused(
         &PayChanVoucher::sign_tick(
+            &DEVNET.chain_domain(),
             &agent_seed,
             Hash32::from_bytes([7; 32]),
             Amount::from_bits(10),
@@ -756,11 +772,22 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
         "different channel",
     );
     refused(
-        &PayChanVoucher::sign_tick(&[0xEE; 32], channel_id, Amount::from_bits(10)).to_uri(),
+        &PayChanVoucher::sign_tick(
+            &DEVNET.chain_domain(),
+            &[0xEE; 32],
+            channel_id,
+            Amount::from_bits(10),
+        )
+        .to_uri(),
         "invalid voucher signature",
     );
     refused(&sign(101), "exceeds the channel deposit");
-    let mut tampered = PayChanVoucher::sign_tick(&agent_seed, channel_id, Amount::from_bits(10));
+    let mut tampered = PayChanVoucher::sign_tick(
+        &DEVNET.chain_domain(),
+        &agent_seed,
+        channel_id,
+        Amount::from_bits(10),
+    );
     tampered.cumulative_amount = Amount::from_bits(60);
     refused(&tampered.to_uri(), "invalid voucher signature");
     assert!(
@@ -825,12 +852,14 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
     assert!(raw.starts_with("HTTP/1.1 505"), "{raw}");
 }
 
-/// At `core-0.5.3` a channel closed before its expiry keeps the rest of the deposit in escrow.
-/// The seller's gateway closes it again once it has expired, so the payer gets the rest back
-/// without doing anything; the agent's budget and the seller's history then show what the
-/// stream actually cost.
+/// A channel settled before its expiry keeps the rest of the deposit in escrow. Nobody can close
+/// it with an empty voucher, the seller's gateway included: the rest goes back only through the
+/// payer's signed reclaim, which the network takes from three days after the expiry
+/// (`PAYCHAN_RECLAIM_GRACE_SECS`), so until then the seller's last voucher always wins. The
+/// seller's history shows what the stream earned once, and the agent's budget keeps the deposit
+/// counted until it is reclaimed.
 #[test]
-fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
+fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
     xcr_cli::set_cli_network(DEVNET);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
         run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
@@ -838,13 +867,13 @@ fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
     }
     let dir = temp_dir("refund");
     let d = spawn_daemon(
-        "the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires",
+        "an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it",
         &dir,
     );
     let node = d.addr;
     let shop = dir.join("shop.wallet");
     let shop_seed = [0xC1; 32];
-    cli_init_wallet(&shop, shop_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&shop), shop_seed, node).unwrap();
     let seller = seller_address(&shop_seed);
     // A stream whose channels need only last 8 seconds, so the test can see one expire.
     let short = StreamResource {
@@ -881,7 +910,7 @@ fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
     assert_eq!(paid.signed_bits, 125);
     assert!(paid.status.contains(r#""settled":true"#), "{}", paid.status);
     assert!(
-        paid.status.contains(r#""deposit_returned":false"#),
+        paid.status.contains(r#""payer_reclaims_from_unix":"#),
         "{}",
         paid.status
     );
@@ -899,7 +928,7 @@ fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
         .open_stream_channel(&challenge, Amount::from_bits(300), now())
         .unwrap();
     let payee = Address::from_bytes(xcr_sdk::hex_decode_array::<32>(&challenge.payee).unwrap());
-    let idle_channel = open.channel_id(&payee);
+    let idle_channel = open.channel_id(&DEVNET.chain_domain(), &payee);
     let idle_session = open_session(gw, &open).unwrap();
     let st = close(gw, &idle_session).unwrap();
     assert!(st.contains("nothing to settle"), "{st}");
@@ -916,44 +945,90 @@ fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
     assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
     assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
 
-    // The channels expire; the gateway closes them, and the payer did nothing.
-    let returned = |session: &str| {
-        status(gw, session)
-            .unwrap()
-            .contains(r#""deposit_returned":true"#)
+    // The channels expire. The gateway sends nothing to close them, and could not: the rest of
+    // each deposit stays in escrow, and each status says when the payer may reclaim it.
+    let expiry = |session: &str| {
+        let st = status(gw, session).unwrap();
+        st.split(r#""channel_expiry_unix":"#)
+            .nth(1)
+            .map(|r| {
+                r.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("status has the channel's expiry")
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while !(returned(&paid.session) && returned(&idle_session)) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "deposits were not returned: {} / {}",
-            status(gw, &paid.session).unwrap(),
-            status(gw, &idle_session).unwrap()
-        );
+    let last_expiry = expiry(&paid.session).max(expiry(&idle_session));
+    while now() <= last_expiry + 2 {
         std::thread::sleep(Duration::from_millis(500));
+    }
+    for session in [&paid.session, &idle_session] {
+        let st = status(gw, session).unwrap();
+        assert!(
+            st.contains(&format!(
+                r#""payer_reclaims_from_unix":{}"#,
+                xcr_sdk::paychan_reclaim_opens_at(expiry(session))
+            )),
+            "{st}"
+        );
     }
     assert_eq!(
         channel_on_chain(paid.channel_id, node),
-        (Amount::ZERO, true, Amount::from_bits(125))
+        (Amount::from_bits(875), false, Amount::from_bits(125))
     );
     assert_eq!(
         channel_on_chain(idle_channel, node),
-        (Amount::ZERO, true, Amount::ZERO)
+        (Amount::from_bits(300), false, Amount::ZERO)
     );
-    // The payer is out what it paid and the two opening fees, and nothing else.
+    // No empty close ends a channel at its expiry, the payer's own included.
+    match rpc_call(
+        node,
+        &NodeRpcRequest::ClosePayChannel {
+            channel_id: idle_channel,
+            cumulative_amount: Amount::ZERO,
+            voucher_sig65: Vec::new(),
+        },
+        RPC,
+    )
+    .unwrap()
+    {
+        NodeRpcResponse::ContractReceipt { accepted, .. } => assert!(!accepted),
+        other => panic!("{other:?}"),
+    }
+    // During the seller's grace period the payer's reclaim is refused, so the agent keeps both
+    // channels and their deposits counted.
+    match rpc_call(
+        node,
+        &NodeRpcRequest::ReclaimPayChannel {
+            channel_id: idle_channel,
+            sig65: xcr_sdk::sign_paychan_reclaim(
+                &DEVNET.chain_domain(),
+                &[0xC2; 32],
+                &idle_channel,
+            ),
+        },
+        RPC,
+    )
+    .unwrap()
+    {
+        NodeRpcResponse::ContractReceipt {
+            accepted, message, ..
+        } => {
+            assert!(!accepted);
+            assert!(message.contains("grace period"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
+    assert!(agent.stream_channel(&paid.channel_id).is_some());
+    assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
+    // The payer is out the two deposits and fees; the seller has what the voucher paid.
     assert_eq!(
         balance_of(agent_addr, node).bits(),
-        agent_start - 125 - 2 * fee
+        agent_start - 1_300 - 2 * fee
     );
     assert_eq!(balance_of(seller, node).bits(), seller_start + 125);
-
-    // The agent's budget follows: the unspent 875 + 300 come off today's spending.
-    assert_eq!(agent.reclaim_stream_deposits(now()).bits(), 875 + 300);
-    assert_eq!(agent.spent_today.bits(), 125 + 2 * fee);
-    assert!(agent.stream_channel(&paid.channel_id).is_none());
-    // Reclaiming again finds nothing more.
-    assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
-    assert_eq!(agent.spent_today.bits(), 125 + 2 * fee);
 
     // The seller's history has the stream's income, once.
     let history = xcr_sdk::EncryptedActivityLog::load(
@@ -968,10 +1043,17 @@ fn the_unspent_deposit_goes_back_to_the_payer_when_the_channel_expires() {
     assert_eq!(income.len(), 1, "{:?}", history.entries());
     assert_eq!(income[0].kind, "received");
     assert_eq!(income[0].amount.bits(), 125);
-    // Nothing is left for the gateway to see to.
+    // No voucher is left to settle; the gateway remembers the two channels until their payer
+    // may reclaim them.
     let store = xcr_cli::sidecar_path_for_network(&shop, DEVNET, "stream-vouchers");
-    let left: Vec<_> = fs::read_dir(&store)
-        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+    let left: Vec<String> = fs::read_dir(&store)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
         .unwrap_or_default();
-    assert!(left.is_empty(), "{left:?}");
+    let channels = left.iter().filter(|f| f.ends_with(".channel")).count();
+    assert_eq!(channels, 2, "{left:?}");
+    assert!(!left.iter().any(|f| f.ends_with(".voucher")), "{left:?}");
 }

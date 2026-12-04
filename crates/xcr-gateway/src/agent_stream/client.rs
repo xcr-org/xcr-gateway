@@ -188,7 +188,7 @@ pub fn run_paid_stream(
     let payee = hex_decode_array::<32>(&challenge.payee)
         .map(Address::from_bytes)
         .ok_or("challenge payee is not a pocket address")?;
-    let channel_id = open.channel_id(&payee);
+    let channel_id = open.channel_id(&pocket.network.chain_domain(), &payee);
     let session = open_session(gateway, &open)?;
 
     let target = format!("/api/402/stream?session={session}");

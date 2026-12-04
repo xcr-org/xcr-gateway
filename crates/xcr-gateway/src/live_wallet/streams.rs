@@ -66,7 +66,7 @@ impl LiveWalletGateway {
             let hub = StreamHub::new(
                 self.stream_resources.clone(),
                 self.pocket_addr,
-                self.network.chain_id(),
+                self.network.chain_domain(),
                 self.node_addr,
                 Some(store),
             );

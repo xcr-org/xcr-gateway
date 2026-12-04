@@ -57,8 +57,8 @@
 //!    every `voucher_interval_units` units received.
 //! 5. `POST /api/402/stream/close?session=ID`, or the stream simply ending, settles the highest
 //!    voucher. `GET /api/402/stream/status?session=ID` shows what was delivered, paid and settled
-//!    (`state` is `open`, `streaming`, `settling`, then `ended`), and whether the channel has
-//!    been closed and the rest of the deposit returned (`deposit_returned`).
+//!    (`state` is `open`, `streaming`, `settling`, then `ended`), and from when the payer may
+//!    take back what the channel still holds (`payer_reclaims_from_unix`).
 //!
 //! # What each side can lose
 //!
@@ -77,30 +77,34 @@
 //!   never stalls the stream. A buyer that chooses to sign ahead of delivery risks exactly the
 //!   amount it signed ahead, and never more than its channel deposit; the gateway refuses
 //!   vouchers above `cost(max_units)`, which it could never earn. The unspent deposit is the
-//!   payer's again once the channel expires: see below.
+//!   payer's to reclaim once the channel has expired and the seller's grace period has passed:
+//!   see below.
 //!
 //! # The rest of the deposit
 //!
-//! At `core-0.5.3` the node's channel close pays the seller the voucher's amount and, if the
-//! channel has not expired, leaves the rest in escrow; a close at or after the expiry (which
-//! needs no voucher and no signature) returns it to the payer. So the gateway remembers every
-//! channel it opened a session on, also across restarts, and closes each one when it expires
-//! ([`StreamHub::housekeeping`]): the payer gets the unspent deposit back without asking, a few
-//! seconds after `expiry_unix`. A voucher the node has not taken by then is submitted first and
-//! holds the refund back for at most [`REFUND_GRACE_SECS`]. A payer can also close an expired
-//! channel itself ([`crate::agent_pay::ScopedAgentPocket::reclaim_stream_deposits`]); it cannot
-//! have the rest any earlier than the expiry it signed.
+//! A voucher close pays the seller the voucher's amount; once the channel has expired it also
+//! closes the channel and returns the rest to the payer. Nobody can close a channel with a zero,
+//! unsigned or already-settled voucher, before its expiry or after it, so nobody can cut off the
+//! seller's newer voucher by racing it at the expiry. What a channel still holds after the
+//! seller's last voucher goes back to the payer only through the payer's own signed reclaim
+//! (`ReclaimPayChannel`), which the network takes from [`xcr_sdk::PAYCHAN_RECLAIM_GRACE_SECS`] (three
+//! days) after the expiry ([`paychan_reclaim_opens_at`]); until then the seller's voucher wins.
+//! So this gateway, the payee, never returns a deposit itself: it settles every voucher it holds
+//! as soon as it can, retrying while the node does not take it, and remembers every channel it
+//! opened a session on (also across restarts) until the payer's reclaim opens
+//! ([`StreamHub::housekeeping`]). The payer's side is
+//! [`crate::agent_pay::ScopedAgentPocket::reclaim_stream_deposits`].
 //!
 //! What each settled voucher paid is queued for the seller's history
 //! ([`StreamHub::drain_income`]).
 //!
 //! Neither bound is a tuned constant: both follow from the three numbers in the challenge.
 //!
-//! # Limits at `core-0.5.3`
+//! # Limits
 //!
-//! - The node's channel close takes whole-bit [`PayChanVoucher`]s only. Sub-bit vouchers
-//!   (`xcrchanp1_`) cannot be settled on chain at this tag, so they are not accepted here: prices
-//!   may be fractions of a bit per unit, the vouchers that pay them are whole bits.
+//! - This gateway takes and settles whole-bit [`PayChanVoucher`]s only (`ClosePayChannel`), not
+//!   sub-bit vouchers (`xcrchanp1_`): prices may be fractions of a bit per unit, the vouchers that
+//!   pay them are whole bits.
 //! - The node has no "get channel by id" call (`GetPayChannels` lists 32 channels). A new channel
 //!   is therefore opened *through* the gateway, which then knows its terms first-hand. A channel
 //!   that is already open is accepted only if the node's list or this gateway's own record of it
@@ -125,8 +129,11 @@ use xcr_crypto::{
     PublicKey, Signature, SignatureScheme, ct_eq_slice, domain_hash, os_random_16, os_random_32,
 };
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::{PICO_PER_BIT, PayChanVoucher, hex_decode, hex_encode, paychan_open_signing_digest};
-use xcr_types::{Address, Amount, Hash32};
+use xcr_sdk::{
+    PICO_PER_BIT, PayChanVoucher, hex_decode, hex_encode, paychan_open_signing_digest,
+    paychan_reclaim_opens_at,
+};
+use xcr_types::{Address, Amount, ChainDomain, Hash32};
 
 use crate::agent_pay::{escape_attr, parse_kv_attributes};
 use crate::http::{ChunkedResponse, HttpResponseStream};
@@ -158,9 +165,6 @@ const MAX_KNOWN_CHANNELS: usize = 1_024;
 const MAX_USED_CHALLENGES: usize = 8_192;
 /// Most payments from streams waiting to be written to the seller's history.
 const MAX_QUEUED_INCOME: usize = 1_024;
-/// After a channel expires, a voucher the node has not taken yet holds the payer's refund back
-/// for at most this long: the seller's last chance to be paid from that channel.
-pub const REFUND_GRACE_SECS: u64 = 600;
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -621,9 +625,10 @@ impl StreamOpenRequest {
         self.payer_pubkey.to_address()
     }
 
-    /// The channel this request opens: the digest its signature covers.
-    pub fn channel_id(&self, payee: &Address) -> Hash32 {
+    /// The channel this request opens on the network `chain`: the digest its signature covers.
+    pub fn channel_id(&self, chain: &ChainDomain, payee: &Address) -> Hash32 {
         paychan_open_signing_digest(
+            chain,
             &self.payer(),
             payee,
             self.deposit,
@@ -712,8 +717,6 @@ struct EndedSession {
     id: String,
     channel_id: Hash32,
     channel_expiry_unix: u64,
-    /// The node has closed the channel, which returns what was left of the deposit to the payer.
-    deposit_returned: bool,
     reason: &'static str,
     delivered_units: u64,
     paid_bits: u64,
@@ -732,7 +735,7 @@ struct KnownChannel {
     expiry_unix: u64,
 }
 
-/// A channel a session was opened on, whose deposit has not gone back to its payer yet.
+/// A channel a session was opened on, remembered until its payer may reclaim it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenChannel {
     expiry_unix: u64,
@@ -803,7 +806,7 @@ struct HubState {
     /// Highest vouchers of finished sessions, not yet settled on chain.
     pending: BTreeMap<Hash32, PayChanVoucher>,
     channels: BTreeMap<Hash32, KnownChannel>,
-    /// Channels to close once they expire, so their payers get the rest of the deposit back.
+    /// Channels sessions were opened on, until their payers may reclaim them.
     open_channels: BTreeMap<Hash32, OpenChannel>,
     /// Settled payments not yet in the seller's history ([`StreamHub::drain_income`]).
     income: VecDeque<StreamIncome>,
@@ -825,19 +828,21 @@ pub struct StreamHub {
     wake: Condvar,
     node_addr: SocketAddr,
     payee: Address,
-    network: String,
+    /// The network this hub's channels and vouchers are signed for; challenges name its chain
+    /// id.
+    chain: ChainDomain,
     secret: [u8; 32],
     /// Durable stream records (`None` keeps them in memory only, for tests).
     store: StreamStore,
 }
 
 impl StreamHub {
-    /// A hub paying `payee` (this gateway's pocket) through the node at `node_addr`. Vouchers left
-    /// in `store_dir` by an earlier run are loaded and settled.
+    /// A hub paying `payee` (this gateway's pocket) on the network `chain` through the node at
+    /// `node_addr`. Vouchers left in `store_dir` by an earlier run are loaded and settled.
     pub fn new(
         resources: Vec<StreamResource>,
         payee: Address,
-        network: impl Into<String>,
+        chain: ChainDomain,
         node_addr: SocketAddr,
         store_dir: Option<PathBuf>,
     ) -> Arc<Self> {
@@ -858,15 +863,15 @@ impl StreamHub {
             wake: Condvar::new(),
             node_addr,
             payee,
-            network: network.into(),
+            chain,
             secret: os_random_32(),
             store,
         })
     }
 
     /// Starts the thread that ends sessions whose time is up, retries settlements the node did
-    /// not take, and closes expired channels so their payers get the unspent deposit back. It
-    /// stops when the hub is dropped.
+    /// not take, and forgets channels whose payer may now reclaim them. It stops when the hub is
+    /// dropped.
     pub fn spawn_housekeeping(self: &Arc<Self>) {
         let weak: Weak<Self> = Arc::downgrade(self);
         std::thread::spawn(move || {
@@ -899,67 +904,33 @@ impl StreamHub {
         for channel_id in pending {
             self.settle(&channel_id);
         }
-        self.return_expired_deposits(now);
+        self.forget_reclaimable_channels(now);
     }
 
-    /// Closes every channel whose time is up, which is what makes the node pay the rest of its
-    /// deposit back to the payer: the payer does not have to ask.
-    ///
-    /// At `core-0.5.3` a close before the channel's expiry pays the seller and leaves the rest
-    /// in escrow; only a close at or after the expiry returns it. That close needs no voucher
-    /// and no signature, so the gateway sends it itself. A voucher the node has not taken yet
-    /// goes first, and holds the refund back for at most [`REFUND_GRACE_SECS`].
-    fn return_expired_deposits(&self, now: u64) {
-        let due: Vec<(Hash32, bool)> = {
+    /// Forgets the channels whose payer may now take back what they still hold
+    /// ([`paychan_reclaim_opens_at`]) and for which no voucher is waiting to be settled. Until
+    /// then a channel is remembered, so a voucher settled late is still written to the seller's
+    /// history at the right amount; after it, the channel is the payer's to close.
+    fn forget_reclaimable_channels(&self, now: u64) {
+        let done: Vec<Hash32> = {
             let st = self.lock();
             st.open_channels
                 .iter()
                 .filter(|(id, ch)| {
-                    now >= ch.expiry_unix
+                    now >= paychan_reclaim_opens_at(ch.expiry_unix)
+                        && !st.pending.contains_key(*id)
                         && !st.sessions.values().any(|s| s.channel.channel_id == **id)
                 })
-                .map(|(id, ch)| {
-                    let hold = st.pending.contains_key(id)
-                        && now < ch.expiry_unix.saturating_add(REFUND_GRACE_SECS);
-                    (*id, hold)
-                })
+                .map(|(id, _)| *id)
                 .collect()
         };
-        for (channel_id, hold) in due {
-            if hold {
-                continue;
-            }
-            let resp = rpc_call(
-                self.node_addr,
-                &NodeRpcRequest::ClosePayChannel {
-                    channel_id,
-                    cumulative_amount: Amount::ZERO,
-                    voucher_sig65: Vec::new(),
-                },
-                RPC_TIMEOUT,
-            );
-            match resp {
-                // Closed now, or closed already (by the payer, or by a voucher settled after
-                // the expiry): either way the deposit is back.
-                Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
-                    self.forget_channel(&channel_id, true);
-                }
-                // The node never had it (the open was refused, or its ledger was reset).
-                Ok(NodeRpcResponse::ContractReceipt { message, .. })
-                    if message.contains("PayChan not found") =>
-                {
-                    self.forget_channel(&channel_id, false);
-                }
-                // Not expired by the node's clock yet, or some other refusal: next round.
-                Ok(_) => {}
-                // The node is away: no point asking it about the other channels now.
-                Err(_) => return,
-            }
+        for channel_id in done {
+            self.forget_channel(&channel_id);
         }
     }
 
-    /// Records that `channel` is open on chain and must be closed when it expires. Kept on disk
-    /// too, so a gateway that restarts still returns the deposit.
+    /// Records that `channel` is open on chain, until its payer may reclaim it. Kept on disk too,
+    /// so a gateway that restarts still knows what each channel has paid it.
     fn remember_channel(&self, channel: &ChannelState, resource: &str) {
         let mut st = self.lock();
         let record = st
@@ -976,19 +947,14 @@ impl StreamHub {
         self.store.write_channel(&channel.channel_id, &line);
     }
 
-    fn forget_channel(&self, channel_id: &Hash32, returned: bool) {
+    fn forget_channel(&self, channel_id: &Hash32) {
         let mut st = self.lock();
         st.open_channels.remove(channel_id);
-        if returned {
-            for e in st.ended.iter_mut().filter(|e| e.channel_id == *channel_id) {
-                e.deposit_returned = true;
-            }
-        }
         drop(st);
         self.store.remove_channel(channel_id);
     }
 
-    /// Channels this gateway still has to close when they expire.
+    /// Channels this gateway still remembers: those whose payer may not reclaim them yet.
     pub fn channels_awaiting_expiry(&self) -> usize {
         self.lock().open_channels.len()
     }
@@ -1035,7 +1001,7 @@ impl StreamHub {
             challenge_id: id,
             resource: res.name.clone(),
             payee: self.payee_hex(),
-            network: self.network.clone(),
+            network: self.chain.chain_id.to_owned(),
             terms: res.terms,
             max_unpaid_bits: res.terms.max_unpaid_bits(),
             min_deposit_bits: res.terms.min_deposit_bits(),
@@ -1096,7 +1062,7 @@ impl StreamHub {
         if req.expiry_unix < now.saturating_add(res.min_channel_ttl_secs()) {
             return Err("channel expires too soon (see min_channel_ttl_secs)");
         }
-        let channel_id = req.channel_id(&self.payee);
+        let channel_id = req.channel_id(&self.chain, &self.payee);
         let sig_ok = Signature::from_bytes(&req.sig)
             .is_some_and(|s| req.payer_pubkey.verify(channel_id.as_bytes(), &s));
         if !sig_ok {
@@ -1310,6 +1276,7 @@ impl StreamHub {
             (s.channel, s.channel.base_bits.saturating_add(s.paid_bits()))
         };
         if !v.verify_offchain(
+            &self.chain,
             &channel.channel_id,
             &channel.payer_pubkey,
             Amount::from_bits(channel.capacity_bits),
@@ -1474,7 +1441,6 @@ impl StreamHub {
                 id: id.to_owned(),
                 channel_id: s.channel.channel_id,
                 channel_expiry_unix: s.channel.expiry_unix,
-                deposit_returned: false,
                 reason,
                 delivered_units: s.delivered_units,
                 paid_bits,
@@ -1633,7 +1599,7 @@ impl StreamHub {
         }
         if let Some(e) = st.ended.iter().rev().find(|e| e.id == id) {
             return format!(
-                r#"{{"found":true,"state":"{}","reason":"{}","delivered_units":{},"paid_bits":{},"owed_bits":{},"settled":{},"settlement":"{}","channel_expiry_unix":{},"deposit_returned":{}}}"#,
+                r#"{{"found":true,"state":"{}","reason":"{}","delivered_units":{},"paid_bits":{},"owed_bits":{},"settled":{},"settlement":"{}","channel_expiry_unix":{},"payer_reclaims_from_unix":{}}}"#,
                 if e.attempted { "ended" } else { "settling" },
                 e.reason,
                 e.delivered_units,
@@ -1642,7 +1608,7 @@ impl StreamHub {
                 e.settled,
                 json_escape(&e.settlement),
                 e.channel_expiry_unix,
-                e.deposit_returned,
+                paychan_reclaim_opens_at(e.channel_expiry_unix),
             );
         }
         r#"{"found":false}"#.to_owned()
@@ -1799,6 +1765,7 @@ pub(crate) fn serve_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcr_consensus::NetworkProfile;
     use xcr_sdk::sign_paychan_open;
 
     fn terms() -> StreamTerms {
@@ -1824,12 +1791,16 @@ mod tests {
 
     const PAYER_SEED: [u8; 32] = [0x91; 32];
     const NOW: u64 = 1_900_000_000;
+    /// The network every hub in these tests serves.
+    fn devnet_chain() -> ChainDomain {
+        NetworkProfile::LocalDevnet.chain_domain()
+    }
 
     fn hub() -> Arc<StreamHub> {
         StreamHub::new(
             vec![resource()],
             Address::from_bytes([0x22; 32]),
-            "xcr-devnet-local",
+            devnet_chain(),
             "127.0.0.1:9".parse().unwrap(),
             None,
         )
@@ -1841,6 +1812,7 @@ mod tests {
         let salt = [7u8; 16];
         let fee = Amount::from_bits(500);
         let (_, pk, _, sig) = sign_paychan_open(
+            &hub.chain,
             &PAYER_SEED,
             &hub.payee,
             Amount::from_bits(deposit),
@@ -1881,7 +1853,13 @@ mod tests {
     }
 
     fn voucher(channel_id: Hash32, bits: u64) -> String {
-        PayChanVoucher::sign_tick(&PAYER_SEED, channel_id, Amount::from_bits(bits)).to_uri()
+        PayChanVoucher::sign_tick(
+            &devnet_chain(),
+            &PAYER_SEED,
+            channel_id,
+            Amount::from_bits(bits),
+        )
+        .to_uri()
     }
 
     #[test]
@@ -2031,6 +2009,7 @@ mod tests {
         assert!(hub.check_open(&inflated, NOW).is_err());
         // A channel that pays someone else: its signature does not cover this gateway as payee.
         let (_, pk, _, sig) = sign_paychan_open(
+            &hub.chain,
             &PAYER_SEED,
             &Address::from_bytes([0x33; 32]),
             good.deposit,
@@ -2066,15 +2045,24 @@ mod tests {
             Err(VoucherError::WrongChannel)
         );
         // Signed by someone who is not the channel's payer.
-        let forged =
-            PayChanVoucher::sign_tick(&[0x55; 32], channel_id, Amount::from_bits(10)).to_uri();
+        let forged = PayChanVoucher::sign_tick(
+            &devnet_chain(),
+            &[0x55; 32],
+            channel_id,
+            Amount::from_bits(10),
+        )
+        .to_uri();
         assert_eq!(
             hub.accept_voucher(&id, &forged, now),
             Err(VoucherError::BadSignature)
         );
         // A real signature moved onto a larger amount.
-        let mut tampered =
-            PayChanVoucher::sign_tick(&PAYER_SEED, channel_id, Amount::from_bits(10));
+        let mut tampered = PayChanVoucher::sign_tick(
+            &devnet_chain(),
+            &PAYER_SEED,
+            channel_id,
+            Amount::from_bits(10),
+        );
         tampered.cumulative_amount = Amount::from_bits(90);
         assert_eq!(
             hub.accept_voucher(&id, &tampered.to_uri(), now),
@@ -2133,7 +2121,7 @@ mod tests {
         let hub = StreamHub::new(
             vec![res],
             Address::from_bytes([0x22; 32]),
-            "xcr-devnet-local",
+            devnet_chain(),
             "127.0.0.1:9".parse().unwrap(),
             None,
         );
@@ -2247,7 +2235,7 @@ mod tests {
         let hub = StreamHub::new(
             vec![resource()],
             Address::from_bytes([0x22; 32]),
-            "xcr-devnet-local",
+            devnet_chain(),
             // Nothing listens here, so settlement fails and the voucher must be kept.
             std::net::UdpSocket::bind("127.0.0.1:0")
                 .unwrap()
@@ -2303,7 +2291,7 @@ mod tests {
             StreamHub::new(
                 vec![resource()],
                 Address::from_bytes([0x22; 32]),
-                "xcr-devnet-local",
+                devnet_chain(),
                 dead_node,
                 Some(dir.clone()),
             )
@@ -2343,15 +2331,17 @@ mod tests {
         assert_eq!(got, vec![paid.clone()]);
         hub.drain_income(|p| panic!("handed over twice: {p:?}"));
         assert!(!dir.join(paid.file_name()).exists());
-        // A channel is left alone until it expires, and kept while the node can't be asked.
+        // A channel is remembered past its expiry, until its payer may reclaim it.
         hub.housekeeping(NOW + 99);
         hub.housekeeping(NOW + 100);
+        hub.housekeeping(paychan_reclaim_opens_at(NOW + 100) - 1);
         assert_eq!(hub.channels_awaiting_expiry(), 1);
         drop(hub);
         let hub = make();
         assert_eq!(hub.channels_awaiting_expiry(), 1);
         hub.drain_income(|p| panic!("handed over twice: {p:?}"));
-        hub.forget_channel(&channel_id, true);
+        hub.housekeeping(paychan_reclaim_opens_at(NOW + 100));
+        assert_eq!(hub.channels_awaiting_expiry(), 0);
         assert_eq!(make().channels_awaiting_expiry(), 0);
     }
 
@@ -2368,7 +2358,7 @@ mod tests {
             StreamHub::new(
                 vec![resource()],
                 Address::from_bytes([0x22; 32]),
-                "xcr-devnet-local",
+                devnet_chain(),
                 dead_node,
                 Some(dir.clone()),
             )

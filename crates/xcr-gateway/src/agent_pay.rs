@@ -61,8 +61,8 @@
 //!      from the owner's.
 //! 3. **Streams ([`crate::agent_stream`]):** a resource paid for while it streams, over one
 //!    payment channel. The agent's side is [`ScopedAgentPocket::open_stream_channel`],
-//!    [`ScopedAgentPocket::sign_stream_voucher`] and, once a channel has expired,
-//!    [`ScopedAgentPocket::reclaim_stream_deposits`]; the MCP tools are
+//!    [`ScopedAgentPocket::sign_stream_voucher`] and, once a channel has expired and the seller's
+//!    grace period has passed, [`ScopedAgentPocket::reclaim_stream_deposits`]; the MCP tools are
 //!    `xcr_stream_parse_challenge`, `xcr_stream_open`, `xcr_stream_voucher`, `xcr_stream_reclaim`
 //!    and `xcr_issue_stream_challenge`.
 
@@ -74,7 +74,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, domain_hash, os_random_16, os_random_32};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_sdk::{PayChanVoucher, ZeroizingSeed, hex_decode_array, sign_paychan_open};
+use xcr_sdk::{
+    PayChanVoucher, ZeroizingSeed, hex_decode_array, paychan_reclaim_opens_at, sign_paychan_open,
+    sign_paychan_reclaim,
+};
 use xcr_types::{Address, Amount, Hash32};
 
 use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, StreamTerms};
@@ -575,7 +578,9 @@ impl ScopedAgentPocket {
     /// Writes the policy and the day's spending to the state file, if there is one.
     pub fn save_state(&self) -> std::io::Result<()> {
         match &self.state_file {
-            Some(path) => crate::operator::write_owner_only(path, self.state_text().as_bytes()),
+            Some(path) => {
+                xcr_sdk::owner_only::write_owner_only_file(path, self.state_text().as_bytes())
+            }
             None => Ok(()),
         }
     }
@@ -898,8 +903,8 @@ impl ScopedAgentPocket {
     ///
     /// The deposit and fee count against today's budget at once, in full: from here on the seller
     /// can submit this open and hold the deposit until the channel expires, even if no voucher is
-    /// ever signed. What was not spent is taken off again when the channel has expired and the
-    /// node has paid it back ([`Self::reclaim_stream_deposits`]).
+    /// ever signed. What was not spent is taken off again once the agent has reclaimed it, from
+    /// [`xcr_sdk::PAYCHAN_RECLAIM_GRACE_SECS`] after the expiry ([`Self::reclaim_stream_deposits`]).
     pub fn open_stream_channel(
         &mut self,
         challenge: &StreamChallenge,
@@ -956,8 +961,15 @@ impl ScopedAgentPocket {
             .saturating_add(challenge.min_channel_ttl_secs)
             .saturating_add(self.stream_channel_extra_secs);
         let salt = os_random_16();
-        let (_, payer_pubkey, channel_id, sig) =
-            sign_paychan_open(seed.as_bytes(), &payee, deposit, fee, expiry_unix, salt);
+        let (_, payer_pubkey, channel_id, sig) = sign_paychan_open(
+            &self.network.chain_domain(),
+            seed.as_bytes(),
+            &payee,
+            deposit,
+            fee,
+            expiry_unix,
+            salt,
+        );
         self.spent_today = self.spent_today.saturating_add(deposit).saturating_add(fee);
         self.calls_paid_today = self.calls_paid_today.saturating_add(1);
         self.recent_payments.push_back(now);
@@ -1030,27 +1042,30 @@ impl ScopedAgentPocket {
         }
         ch.signed_bits = cumulative;
         Ok(PayChanVoucher::sign_tick(
+            &self.network.chain_domain(),
             seed.as_bytes(),
             *channel_id,
             Amount::from_bits(cumulative),
         ))
     }
 
-    /// What the node says a channel that is past its expiry paid the seller in all, closing the
-    /// channel first if nobody has yet. `None` if the node has no such channel.
-    ///
-    /// Closing an expired channel needs no signature and pays the rest of the deposit back to
-    /// the payer (the seller's gateway normally does it; this works whoever did). The node's
-    /// answer for a channel that is already closed carries the settled amount, so that is the
-    /// answer waited for.
-    fn expired_channel_settled(&self, channel_id: &Hash32) -> Result<Option<Amount>, String> {
+    /// Takes back what the expired channel `channel_id` still holds (`ReclaimPayChannel`, signed
+    /// by this agent's key for its network) and returns what the channel paid the seller in all:
+    /// `Some` once the channel is closed, by this reclaim or before it (by the seller's last
+    /// voucher after the expiry, which also returns the rest). `None` if the node has no such
+    /// channel. The network takes a reclaim only from [`xcr_sdk::paychan_reclaim_opens_at`] on.
+    fn reclaim_channel(&self, channel_id: &Hash32) -> Result<Option<Amount>, String> {
+        let seed = self
+            .agent_seed
+            .as_ref()
+            .ok_or_else(|| "no scoped agent key loaded".to_owned())?;
+        let sig65 = sign_paychan_reclaim(&self.network.chain_domain(), seed.as_bytes(), channel_id);
         for _ in 0..2 {
             let resp = rpc_call(
                 self.node_addr,
-                &NodeRpcRequest::ClosePayChannel {
+                &NodeRpcRequest::ReclaimPayChannel {
                     channel_id: *channel_id,
-                    cumulative_amount: Amount::ZERO,
-                    voucher_sig65: Vec::new(),
+                    sig65: sig65.clone(),
                 },
                 Duration::from_secs(8),
             );
@@ -1069,7 +1084,7 @@ impl ScopedAgentPocket {
                     return Ok(None);
                 }
                 Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
-                    return Err(format!("node refused to close the channel: {message}"));
+                    return Err(format!("node refused to reclaim the channel: {message}"));
                 }
                 Ok(_) => return Err("unexpected reply from the node".to_owned()),
                 Err(e) => return Err(format!("node unreachable: {e}")),
@@ -1078,29 +1093,32 @@ impl ScopedAgentPocket {
         Err("the node closed the channel but does not report it closed".to_owned())
     }
 
-    /// Takes the unspent part of expired channels' deposits off today's spending, so the budget
-    /// shows what streams actually cost. Returns the total the node paid back.
+    /// Takes back the unspent part of this agent's expired channels and takes it off today's
+    /// spending, so the budget shows what streams actually cost. Returns the total the node paid
+    /// back.
     ///
-    /// For every channel of this agent that is past its expiry, the node is asked what the
-    /// channel paid the seller (and to close it, if it is still open); the deposit less that
-    /// amount is back in the agent's pocket. It is taken off `spent_today` if the channel was
-    /// opened today; a deposit from an earlier day is no longer in today's figure. The opening
-    /// fee is spent either way.
+    /// The seller may close a channel with its last voucher until
+    /// [`xcr_sdk::PAYCHAN_RECLAIM_GRACE_SECS`] after the channel's expiry, so a channel is
+    /// reclaimed only from then on ([`xcr_sdk::paychan_reclaim_opens_at`]); earlier ones are kept
+    /// for a later call. For each, the agent signs a reclaim; the node answers what the channel
+    /// paid the seller, and the deposit less that is back in the agent's pocket. It is taken off
+    /// `spent_today` if the channel was opened today; a deposit from an earlier day is no longer
+    /// in today's figure. The opening fee is spent either way.
     ///
-    /// A channel the node does not know is left counted in full: at `core-0.5.3` a signed
-    /// opening can be submitted at any time, so its deposit can still be taken into escrow. A
-    /// channel the node could not be asked about is left for the next call.
+    /// A channel the node does not know is left counted in full: a signed opening can be
+    /// submitted at any time, so its deposit can still be taken into escrow. A channel the node
+    /// could not be asked about, or refused to reclaim, is left for the next call.
     pub fn reclaim_stream_deposits(&mut self, now: u64) -> Amount {
         self.roll_day(now);
         let today = now / 86_400;
         let mut returned = Amount::ZERO;
         let mut kept = Vec::with_capacity(self.stream_channels.len());
         for ch in std::mem::take(&mut self.stream_channels) {
-            if ch.expiry_unix > now {
+            if now < paychan_reclaim_opens_at(ch.expiry_unix) {
                 kept.push(ch);
                 continue;
             }
-            match self.expired_channel_settled(&ch.channel_id) {
+            match self.reclaim_channel(&ch.channel_id) {
                 Ok(Some(settled)) => {
                     let unspent =
                         Amount::from_bits(ch.deposit.bits().saturating_sub(settled.bits()));
@@ -1161,7 +1179,7 @@ pub fn handle_mcp_jsonrpc_with_streams(
             r#"{"name":"xcr_stream_parse_challenge","description":"Parse a WWW-Authenticate: XCR-402-Stream header: the unit, price per unit, voucher interval and credit window of a metered stream, what a channel of deposit_xcr would allow, and whether it fits the agent's spending policy.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"},"deposit_xcr":{"type":"string"}},"required":["www_authenticate","deposit_xcr"]}}"#,
             r#"{"name":"xcr_stream_open","description":"Sign the opening of a payment channel of deposit_xcr for an XCR-402-Stream challenge with the scoped agent key. Returns open_request, the JSON body to POST to the seller's /api/402/stream/open. The deposit is the most the stream can ever cost.","inputSchema":{"type":"object","properties":{"www_authenticate":{"type":"string"},"deposit_xcr":{"type":"string"}},"required":["www_authenticate","deposit_xcr"]}}"#,
             r#"{"name":"xcr_stream_voucher","description":"Sign the channel voucher that pays for units_received units of a stream (the total received so far, not the units since the last voucher). Returns the xcrchan1_ voucher to POST to the seller's /api/402/stream/voucher?session=ID. Call it at least every voucher_interval_units units, only for units actually received.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"string"},"units_received":{"type":"integer"}},"required":["channel_id","units_received"]}}"#,
-            r#"{"name":"xcr_stream_reclaim","description":"For every streaming channel of this agent that has expired, ask the node what it paid the seller, close it if it is still open (which pays the rest of the deposit back), and take the unspent part off today's spending. Returns the amount returned and the budget left.","inputSchema":{"type":"object","properties":{}}}"#,
+            r#"{"name":"xcr_stream_reclaim","description":"For every streaming channel of this agent whose seller grace period has passed (three days after the channel expired), reclaim what it still holds with the agent's signature, ask the node what it paid the seller, and take the unspent part off today's spending. Channels still in their grace period are left for a later call. Returns the amount returned and the budget left.","inputSchema":{"type":"object","properties":{}}}"#,
             r#"{"name":"xcr_issue_stream_challenge","description":"Issue an XCR-402-Stream challenge for one of this gateway's metered stream resources.","inputSchema":{"type":"object","properties":{"resource":{"type":"string"}},"required":["resource"]}}"#,
         ),
         "tools/call" => {
@@ -1310,7 +1328,8 @@ pub fn handle_mcp_jsonrpc_with_streams(
                                 &id_raw,
                                 &format!(
                                     r#"{{"opened":true,"channel_id":"{}","expiry_unix":{},"open_request":"{}",{terms}}}"#,
-                                    req.channel_id(&payee).to_hex(),
+                                    req.channel_id(&agent.network.chain_domain(), &payee)
+                                        .to_hex(),
                                     req.expiry_unix,
                                     json_escape(&req.to_json()),
                                 ),
