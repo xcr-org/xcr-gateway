@@ -22,6 +22,7 @@ use std::time::Duration;
 use std::{env, fs, thread};
 
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_gateway::GatewayListeners;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
 use xcr_net::NodeRpcResponse;
 use xcr_node::run_node_daemon;
@@ -81,11 +82,27 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// A visitor's gateway: their own wallet, on a loopback wallet listener.
 fn start_gateway(wallet: &Path, node: SocketAddr) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let w = wallet.to_path_buf();
-    thread::spawn(move || serve_live_wallet_gateway(listener, &w, node, "practice".into(), DEVNET));
+    let listeners = GatewayListeners::wallet_only(listener);
+    thread::spawn(move || {
+        serve_live_wallet_gateway(listeners, &w, node, "practice".into(), DEVNET)
+    });
+    addr
+}
+
+/// A site's gateway: what it serves its visitors, on a public listener with no wallet page.
+fn start_shop_gateway(wallet: &Path, node: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let w = wallet.to_path_buf();
+    let listeners = GatewayListeners::public_only(listener);
+    thread::spawn(move || {
+        serve_live_wallet_gateway(listeners, &w, node, "practice".into(), DEVNET)
+    });
     addr
 }
 
@@ -97,6 +114,15 @@ fn start(tag: &str) -> (SocketAddr, PathBuf) {
         .local_addr()
         .unwrap();
     (start_gateway(&dir.join("visitor.wallet"), no_node), dir)
+}
+
+/// A site's gateway on a fresh wallet with no node behind it, to get `402` challenges from.
+fn start_shop(dir: &Path) -> SocketAddr {
+    let no_node = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    start_shop_gateway(&dir.join("shop.wallet"), no_node)
 }
 
 fn host(addr: SocketAddr) -> String {
@@ -236,7 +262,32 @@ fn window_post(addr: SocketAddr, token: &str, path: &str, body: &str) -> Reply {
 fn a_site_can_open_the_wallets_window_but_not_read_fetch_or_frame_it() {
     let (addr, dir) = start("window");
 
-    // The script is a shop endpoint, like the checkout script: any site may load it.
+    // The script is a shop endpoint, like the checkout script: any site may load it from the
+    // site's own gateway (its public listener, which has no wallet window to open).
+    let shop = start_shop(&dir);
+    let js = send(
+        shop,
+        "GET",
+        "/embed/xcr-micropass.js",
+        &from_other_site(shop),
+        "",
+    );
+    assert_eq!(js.code, 200);
+    assert!(js.cors());
+    assert!(js.body.contains("customElements.define('xcr-micropass'"));
+    let behind_proxy = send(
+        shop,
+        "GET",
+        "/embed/xcr-micropass.js",
+        "Host: shop.example\r\nOrigin: https://blog.example\r\n",
+        "",
+    );
+    assert_eq!(behind_proxy.code, 200);
+    for headers in [opened_by_other_site(shop), host(shop)] {
+        let none = send(shop, "GET", "/micropass", &headers, "");
+        assert_eq!(none.code, 404, "{}", none.body);
+    }
+    // The visitor's wallet does not hand the script, or anything else, to other sites.
     let js = send(
         addr,
         "GET",
@@ -244,17 +295,8 @@ fn a_site_can_open_the_wallets_window_but_not_read_fetch_or_frame_it() {
         &from_other_site(addr),
         "",
     );
-    assert_eq!(js.code, 200);
-    assert!(js.cors());
-    assert!(js.body.contains("customElements.define('xcr-micropass'"));
-    let behind_proxy = send(
-        addr,
-        "GET",
-        "/embed/xcr-micropass.js",
-        "Host: shop.example\r\nOrigin: https://blog.example\r\n",
-        "",
-    );
-    assert_eq!(behind_proxy.code, 200);
+    assert_eq!(js.code, 403);
+    assert!(!js.cors());
 
     // Opening the window is a cross-site navigation to a document: served, with no CORS header,
     // no cookie, and headers that forbid framing it.
@@ -320,11 +362,12 @@ fn a_site_can_open_the_wallets_window_but_not_read_fetch_or_frame_it() {
 #[test]
 fn other_sites_cannot_ask_for_a_payment_confirm_one_or_touch_budgets() {
     let (addr, dir) = start("hostile");
+    let shop = start_shop(&dir);
     let ok = set_budget(addr, NEWS, "0.05", "0.02");
     assert!(ok.body.contains(r#""ok":true"#), "{}", ok.body);
     let window = micropass_token(addr);
     let wallet = wallet_token(addr);
-    let body = request_body(NEWS, &challenge(addr, "/articles/1", "0.01"));
+    let body = request_body(NEWS, &challenge(shop, "/articles/1", "0.01"));
 
     // A page on another site, even one that somehow held both tokens and claims to be the
     // site with the budget: refused before anything runs, with no CORS header to read it by.
@@ -412,6 +455,7 @@ fn other_sites_cannot_ask_for_a_payment_confirm_one_or_touch_budgets() {
 #[test]
 fn nothing_over_the_ceiling_or_from_a_site_without_a_budget_is_paid_unasked() {
     let (addr, dir) = start("ceiling");
+    let shop = start_shop(&dir);
     assert!(
         set_budget(addr, NEWS, "0.05", "0.02")
             .body
@@ -437,7 +481,7 @@ fn nothing_over_the_ceiling_or_from_a_site_without_a_budget_is_paid_unasked() {
     let ask = |body: &str| window_post(addr, &window, "/api/micropass/request", body);
 
     // Over the ceiling (0.03 > 0.02): the wallet asks, and nothing is paid.
-    let over = challenge(addr, "/articles/1", "0.03");
+    let over = challenge(shop, "/articles/1", "0.03");
     let r = ask(&request_body(NEWS, &over));
     assert_eq!(r.code, 200, "{}", r.body);
     assert_eq!(r.decision(), "confirm", "{}", r.body);
@@ -454,7 +498,7 @@ fn nothing_over_the_ceiling_or_from_a_site_without_a_budget_is_paid_unasked() {
 
     // A site with no budget is asked about even for the smallest amount. A hostile site can't
     // borrow another's budget: the budget belongs to the origin the browser reports.
-    let small = challenge(addr, "/articles/2", "0.000001");
+    let small = challenge(shop, "/articles/2", "0.000001");
     let r = ask(&request_body("https://evil.example", &small));
     assert_eq!(r.decision(), "confirm", "{}", r.body);
     assert!(
@@ -468,12 +512,12 @@ fn nothing_over_the_ceiling_or_from_a_site_without_a_budget_is_paid_unasked() {
         "https://news.example.evil.example",
         "https://sub.news.example",
     ] {
-        let r = ask(&request_body(lookalike, &challenge(addr, "/a", "0.01")));
+        let r = ask(&request_body(lookalike, &challenge(shop, "/a", "0.01")));
         assert_eq!(r.decision(), "confirm", "{lookalike}: {}", r.body);
     }
 
     // Requests the wallet refuses outright, whoever would approve them.
-    let good = request_body(NEWS, &challenge(addr, "/articles/3", "0.01"));
+    let good = request_body(NEWS, &challenge(shop, "/articles/3", "0.01"));
     let recipient = json_string_field(&good, "recipient").unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -544,7 +588,7 @@ fn nothing_over_the_ceiling_or_from_a_site_without_a_budget_is_paid_unasked() {
             .body
             .contains(r#""ok":true"#)
     );
-    let r = ask(&request_body(NEWS, &challenge(addr, "/articles/4", "0.01")));
+    let r = ask(&request_body(NEWS, &challenge(shop, "/articles/4", "0.01")));
     assert_eq!(r.decision(), "confirm", "{}", r.body);
     stop(addr, dir);
 }
@@ -625,7 +669,7 @@ fn a_site_is_paid_within_its_budget_and_the_visitor_is_asked_beyond_it() {
     let visitor_wallet = dir.join("visitor.wallet");
     cli_init_wallet(&shop_wallet, [0xC1; 32], node).unwrap();
     let (visitor_pocket, _) = cli_init_wallet(&visitor_wallet, [0xC2; 32], node).unwrap();
-    let shop = start_gateway(&shop_wallet, node);
+    let shop = start_shop_gateway(&shop_wallet, node);
     let wallet = start_gateway(&visitor_wallet, node);
     let fee = 500u64; // the wallet's fee for a private payment
     let spent = |start: Amount| start.bits() - balance(&visitor_wallet, node).bits();

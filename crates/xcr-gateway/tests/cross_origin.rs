@@ -8,6 +8,12 @@
 //! page's browser sends and check the wallet refuses them, while the shop endpoints customers use
 //! stay open to every site.
 //!
+//! The wallet and the shop endpoints are also on two different sockets
+//! (`xcr_gateway::GatewayListeners`): the public one, which a shop puts behind its reverse proxy,
+//! has no wallet routes at all, and the wallet one answers only this computer. A proxy makes
+//! every request arrive from loopback, often with a loopback `Host`, so on a shared socket a
+//! customer's request for `/` looked exactly like the owner's.
+//!
 //! No node runs: the gateway points at a closed local port. Nothing tested here needs the node.
 
 use std::io::{Read, Write};
@@ -15,6 +21,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::{env, fs, thread};
 
+use xcr_gateway::GatewayListeners;
 use xcr_gateway::live_wallet::{
     serve_live_wallet_gateway, serve_live_wallet_gateway_with_password,
 };
@@ -70,17 +77,33 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-/// Starts a gateway on a fresh wallet (with `password`, if given) and returns its address.
+/// Starts a personal wallet gateway (a wallet listener only) on a fresh wallet (with `password`,
+/// if given) and returns its address.
 fn start(tag: &str, password: Option<&'static str>) -> (SocketAddr, PathBuf) {
-    let dir = temp_dir(tag);
-    let wallet = dir.join("shop.wallet");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let dir = start_on(tag, password, GatewayListeners::wallet_only(listener));
+    (addr, dir)
+}
+
+/// Starts a shop's gateway: a public listener for customers and a wallet listener for the
+/// owner. Returns `(public, wallet)` addresses.
+fn start_shop(tag: &str) -> (SocketAddr, SocketAddr, PathBuf) {
+    let public = TcpListener::bind("127.0.0.1:0").unwrap();
+    let wallet = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (public_addr, wallet_addr) = (public.local_addr().unwrap(), wallet.local_addr().unwrap());
+    let dir = start_on(tag, None, GatewayListeners::both(public, wallet));
+    (public_addr, wallet_addr, dir)
+}
+
+fn start_on(tag: &str, password: Option<&'static str>, listeners: GatewayListeners) -> PathBuf {
+    let dir = temp_dir(tag);
+    let wallet = dir.join("shop.wallet");
     let node = no_node();
     let w = wallet.clone();
     thread::spawn(move || match password {
         Some(pw) => serve_live_wallet_gateway_with_password(
-            listener,
+            listeners,
             &w,
             Some(pw),
             node,
@@ -88,14 +111,14 @@ fn start(tag: &str, password: Option<&'static str>) -> (SocketAddr, PathBuf) {
             xcr_consensus::NetworkProfile::LocalDevnet,
         ),
         None => serve_live_wallet_gateway(
-            listener,
+            listeners,
             &w,
             node,
             "practice".into(),
             xcr_consensus::NetworkProfile::LocalDevnet,
         ),
     });
-    (addr, dir)
+    dir
 }
 
 fn stop(addr: SocketAddr, dir: PathBuf) {
@@ -279,7 +302,7 @@ fn the_wallet_page_and_programs_still_work() {
 
 #[test]
 fn shop_endpoints_stay_open_to_every_site() {
-    let (addr, dir) = start("shop", None);
+    let (addr, wallet_addr, dir) = start_shop("shop");
     for path in [
         "/embed/xcr-checkout.js",
         "/api/invoice-uri?amount=4.95&invoice=WEB-1&memo=Coffee",
@@ -322,6 +345,174 @@ fn shop_endpoints_stay_open_to_every_site() {
     );
     assert_eq!(rec_check.code, 200, "{}", rec_check.body);
     assert!(rec_check.cors());
+    stop(wallet_addr, dir);
+}
+
+/// The routes of the wallet, as a proxy or a program would ask for them.
+const WALLET_POSTS: [&str; 12] = [
+    "/rpc",
+    "/mcp",
+    "/api/pay?amount=1.00",
+    "/api/backup",
+    "/api/export-mnemonic",
+    "/api/recover?words=abandon",
+    "/api/wallet/unlock",
+    "/api/wallet/lock",
+    "/api/cold/sign",
+    "/api/refund?id=1",
+    "/api/micropass/confirm",
+    "/api/shutdown",
+];
+
+#[test]
+fn a_reverse_proxy_in_front_of_the_public_listener_cannot_reach_the_wallet() {
+    let (public, wallet, dir) = start_shop("proxy");
+    let token = session_token(wallet);
+
+    // A request passed on by a reverse proxy on the same machine: it arrives from 127.0.0.1,
+    // and the proxy has set `Host` to the address it forwards to (nginx's default). The second
+    // names the wallet's own address; the third is the wallet page's own request, session
+    // token and all. None of it matters: the public socket has no wallet behind it.
+    let as_proxied = [
+        host(public),
+        host(wallet),
+        format!("{}Sec-Fetch-Site: none\r\n", host(public)),
+        format!(
+            "{}X-XCR-CSRF: {token}\r\nX-XCR-Token: {token}\r\n",
+            from_wallet_page(public)
+        ),
+        format!(
+            "{}X-XCR-CSRF: {token}\r\nX-XCR-Token: {token}\r\n",
+            from_wallet_page(wallet)
+        ),
+    ];
+    for headers in &as_proxied {
+        for path in WALLET_GETS
+            .into_iter()
+            .chain(["/micropass", "/api/receipts"])
+        {
+            let r = send(public, "GET", path, headers, "");
+            assert_eq!(r.code, 404, "GET {path} with {headers:?}: {}", r.body);
+            assert!(!r.cors(), "{path}");
+            assert!(
+                !r.body.contains("CSRF") && !r.body.contains(&token),
+                "{path}"
+            );
+        }
+        for path in WALLET_POSTS {
+            let r = send(public, "POST", path, headers, "{}");
+            assert_eq!(r.code, 404, "POST {path} with {headers:?}: {}", r.body);
+        }
+    }
+
+    // The same requests on the wallet's own socket are the owner's, and work.
+    for path in ["/", "/api/state", "/api/history", "/api/receipts"] {
+        let r = send(
+            wallet,
+            "GET",
+            path,
+            &format!("{}X-XCR-CSRF: {token}\r\n", host(wallet)),
+            "",
+        );
+        assert_eq!(r.code, 200, "{path}: {}", r.body);
+    }
+    // And the gateway was not shut down by any of the POSTs above.
+    let r = send(
+        public,
+        "GET",
+        "/api/qr.svg?data=still-here",
+        &host(public),
+        "",
+    );
+    assert_eq!(r.code, 200);
+
+    // An owner who points a proxy at the wallet's socket by mistake is told so.
+    for proxy_header in [
+        "X-Forwarded-For: 203.0.113.9",
+        "Forwarded: for=203.0.113.9",
+        "Via: 1.1 p",
+    ] {
+        let r = send(
+            wallet,
+            "GET",
+            "/",
+            &format!("{}{proxy_header}\r\n", host(wallet)),
+            "",
+        );
+        assert_eq!(r.code, 403, "{proxy_header}: {}", r.body);
+        assert!(r.body.contains("proxy"), "{}", r.body);
+        assert!(!r.body.contains("const CSRF"));
+    }
+    stop(wallet, dir);
+}
+
+#[test]
+fn a_gateway_with_no_wallet_listener_has_no_wallet_page() {
+    let public = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = public.local_addr().unwrap();
+    let dir = start_on("public_only", None, GatewayListeners::public_only(public));
+    for path in WALLET_GETS {
+        let r = send(addr, "GET", path, &host(addr), "");
+        assert_eq!(r.code, 404, "{path}: {}", r.body);
+    }
+    for path in WALLET_POSTS {
+        let r = send(addr, "POST", path, &host(addr), "{}");
+        assert_eq!(r.code, 404, "{path}: {}", r.body);
+    }
+    let r = send(
+        addr,
+        "GET",
+        "/api/pay-button?amount=5.00",
+        &from_other_site(addr),
+        "",
+    );
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert!(r.cors());
+    // Nothing can stop it over HTTP either; the thread ends with the test process.
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_wallet_listener_that_is_not_on_loopback_is_refused() {
+    let dir = temp_dir("exposed_wallet");
+    let exposed = TcpListener::bind("0.0.0.0:0").unwrap();
+    let res = serve_live_wallet_gateway(
+        GatewayListeners::wallet_only(exposed),
+        &dir.join("shop.wallet"),
+        no_node(),
+        "practice".into(),
+        xcr_consensus::NetworkProfile::LocalDevnet,
+    );
+    let err = res.expect_err("a wallet page on every interface must not be served");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("loopback"), "{err}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn other_sites_get_nothing_from_a_personal_wallet_not_even_a_shop_endpoint() {
+    let (addr, dir) = start("personal", None);
+    // On a personal wallet these would tell any web page the owner's receive code.
+    for path in [
+        "/api/invoice-uri?amount=4.95&invoice=WEB-1",
+        "/api/receipt-key",
+        "/api/pay-button?amount=5.00",
+        "/.well-known/xcr-pay.json",
+        "/api/qr.svg",
+    ] {
+        let r = send(addr, "GET", path, &from_other_site(addr), "");
+        assert_eq!(r.code, 403, "{path}: {}", r.body);
+        assert!(!r.cors(), "{path}");
+        // The wallet page itself, and a program on this computer, still use them.
+        for headers in [from_wallet_page(addr), host(addr)] {
+            let r = send(addr, "GET", path, &headers, "");
+            assert_eq!(r.code, 200, "{path}: {}", r.body);
+            assert!(
+                !r.cors(),
+                "{path}: the wallet listener never sends a CORS header"
+            );
+        }
+    }
     stop(addr, dir);
 }
 
@@ -573,7 +764,7 @@ fn mainnet_gateway_refuses_unmarked_clock_derived_seed() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let res = serve_live_wallet_gateway(
-        listener,
+        GatewayListeners::wallet_only(listener),
         &bad_wallet,
         no_node(),
         "Mainnet".into(),

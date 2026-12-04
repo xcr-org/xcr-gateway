@@ -34,7 +34,7 @@ use xcr_gateway::explorer::{
     explorer_seeds_for_network, explorer_snapshot_json_for_network, serve_explorer_for_network,
 };
 use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
-use xcr_gateway::serve_gateway;
+use xcr_gateway::{GatewayListeners, serve_gateway};
 
 fn try_open_browser(url: &str) {
     if cfg!(target_os = "windows") {
@@ -46,8 +46,71 @@ fn try_open_browser(url: &str) {
     }
 }
 
+/// Where the public listener binds when neither `--http` nor `--wallet-http` is given.
+const DEFAULT_PUBLIC_ADDR: &str = "127.0.0.1:8080";
+
+fn bind_or_exit(flag: &str, addr: &str) -> TcpListener {
+    TcpListener::bind(addr).unwrap_or_else(|e| {
+        eprintln!("failed to bind {flag} {addr}: {e}");
+        process::exit(1);
+    })
+}
+
+/// Why `--wallet-http ADDR` cannot be used, if it cannot: the wallet page is only ever served
+/// on a loopback address, given as an IP address so no name lookup decides where it listens.
+fn wallet_bind_problem(addr: &str) -> Option<String> {
+    match addr.parse::<SocketAddr>() {
+        Err(_) => Some(format!(
+            "--wallet-http needs an IP address and port on this computer, for example 127.0.0.1:8081 (got '{addr}')."
+        )),
+        Ok(a) if !a.ip().is_loopback() => Some(format!(
+            "--wallet-http {addr}: the wallet page is only served on this computer (127.0.0.1 or [::1]). \
+             To use it from another machine, tunnel to it (for example `ssh -L 8081:127.0.0.1:8081 HOST`). \
+             Customers reach the checkout API on --http, which never serves the wallet."
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// Binds what `--http` and `--wallet-http` ask for. With neither, only the public listener, on
+/// [`DEFAULT_PUBLIC_ADDR`]: the wallet page is off unless `--wallet-http` turns it on.
+fn bind_gateway_listeners(public: Option<&str>, wallet: Option<&str>) -> GatewayListeners {
+    let Some(wallet) = wallet else {
+        return GatewayListeners::public_only(bind_or_exit(
+            "--http",
+            public.unwrap_or(DEFAULT_PUBLIC_ADDR),
+        ));
+    };
+    if let Some(problem) = wallet_bind_problem(wallet) {
+        eprintln!("{problem}");
+        process::exit(2);
+    }
+    let wallet = bind_or_exit("--wallet-http", wallet);
+    match public {
+        Some(public) => GatewayListeners::both(bind_or_exit("--http", public), wallet),
+        None => GatewayListeners::wallet_only(wallet),
+    }
+}
+
+/// Prints where each listener is, and returns the wallet page's URL if it is on.
+fn print_listeners(listeners: &GatewayListeners) -> Option<String> {
+    let wallet_url = listeners.wallet_addr().map(|a| format!("http://{a}"));
+    match &wallet_url {
+        Some(url) => println!("  Wallet page    : {url}  (this computer only)"),
+        None => {
+            println!("  Wallet page    : off  (start with --wallet-http 127.0.0.1:PORT to open it)")
+        }
+    }
+    match listeners.public_addr() {
+        Some(a) => println!("  Public checkout: http://{a}  (shop endpoints only, no wallet)"),
+        None => println!("  Public checkout: off  (add --http ADDR to serve customers)"),
+    }
+    wallet_url
+}
+
 fn main() {
-    let mut bind_addr = String::from("127.0.0.1:8080");
+    let mut public_bind: Option<String> = None;
+    let mut wallet_bind: Option<String> = None;
     let mut data_dir = PathBuf::from("./gateway-data");
     let mut explorer_mode = false;
     let mut relay_mode = false;
@@ -83,7 +146,11 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--http" if i + 1 < args.len() => {
-                bind_addr = args[i + 1].clone();
+                public_bind = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--wallet-http" if i + 1 < args.len() => {
+                wallet_bind = Some(args[i + 1].clone());
                 i += 2;
             }
             "--data-dir" if i + 1 < args.len() => {
@@ -181,7 +248,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--wallet-http 127.0.0.1:8081] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
@@ -230,61 +297,38 @@ fn main() {
         return;
     }
 
-    let listener = TcpListener::bind(&bind_addr).unwrap_or_else(|e| {
-        eprintln!("failed to bind HTTP gateway at {bind_addr}: {e}");
-        process::exit(1);
-    });
-    let actual = listener.local_addr().unwrap();
-    let browser_url = format!("http://{actual}");
-
-    if relay_mode {
-        xcr_cli::set_cli_network(public_network);
-        let target_node = live_node_addr.unwrap_or_else(|| {
-            public_network
-                .seed_nodes()
-                .first()
-                .copied()
-                .unwrap_or("127.0.0.1:9500")
-                .parse()
-                .unwrap()
-        });
-        println!("==========================================================================");
-        println!(
-            "  Credits (∀ / XCR) — Payment relay ({})",
-            public_network.chain_id()
-        );
-        println!("  Passes signed payments on to : {target_node}");
-        println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
-        println!("==========================================================================");
-        if let Err(err) = xcr_gateway::relay::serve_relay(listener, target_node, &data_dir) {
-            eprintln!("relay error: {err}");
-            process::exit(1);
+    // The relay and the explorer hold no wallet: one public listener.
+    if relay_mode || explorer_mode {
+        if wallet_bind.is_some() {
+            eprintln!(
+                "--wallet-http does not go with --relay or --explorer: they have no wallet. Use --http."
+            );
+            process::exit(2);
         }
+        let listener = bind_or_exit(
+            "--http",
+            public_bind.as_deref().unwrap_or(DEFAULT_PUBLIC_ADDR),
+        );
+        let browser_url = format!("http://{}", listener.local_addr().unwrap());
+        serve_relay_or_explorer(
+            listener,
+            &browser_url,
+            relay_mode,
+            public_network,
+            live_node_addr,
+            &data_dir,
+            custom_seeds,
+            open_browser,
+        );
         return;
     }
 
-    if explorer_mode {
-        if custom_seeds.is_empty() {
-            custom_seeds = explorer_seeds_for_network(public_network)
-                .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
-                .collect();
-        }
-        println!("==========================================================================");
-        println!(
-            "  Credits (∀ / XCR) — Live Explorer ({})",
-            public_network.chain_id()
+    // `--open` opens the wallet page, which exists only on the wallet listener.
+    if open_browser && wallet_bind.is_none() {
+        eprintln!(
+            "--open opens the wallet page, which is off. Add --wallet-http 127.0.0.1:PORT (the wallet page is never served on --http)."
         );
-        println!("  Gateway Build: {}", xcr_types::FULL_VERSION);
-        println!("  Listening on : {browser_url}");
-        println!("==========================================================================");
-        if open_browser {
-            try_open_browser(&browser_url);
-        }
-        if let Err(err) = serve_explorer_for_network(listener, custom_seeds, public_network) {
-            eprintln!("explorer error: {err}");
-            process::exit(1);
-        }
-        return;
+        process::exit(2);
     }
 
     if !stream_resources.is_empty()
@@ -309,10 +353,11 @@ fn main() {
         println!("  Credits (∀ / XCR) — Live Network Wallet & Merchant POS Terminal");
         println!("  Connected Node : {target_node} ({network_label})");
         println!("  Wallet Seed    : {}", w_path.display());
-        println!("  Open in browser: {browser_url}");
+        let listeners = bind_gateway_listeners(public_bind.as_deref(), wallet_bind.as_deref());
+        let wallet_url = print_listeners(&listeners);
         println!("==========================================================================");
-        if open_browser {
-            try_open_browser(&browser_url);
+        if let (true, Some(url)) = (open_browser, &wallet_url) {
+            try_open_browser(url);
         }
         for res in &stream_resources {
             println!(
@@ -325,7 +370,7 @@ fn main() {
             );
         }
         if let Err(err) = serve_live_wallet_gateway_with_options(
-            listener,
+            listeners,
             &w_path,
             target_node,
             network_label,
@@ -345,14 +390,126 @@ fn main() {
 
     println!("==========================================================================");
     println!("  Credits (∀ / XCR) — Consumer Wallet & Merchant POS Gateway");
-    println!("  Open in browser: {browser_url}");
+    let listeners = bind_gateway_listeners(public_bind.as_deref(), wallet_bind.as_deref());
+    let wallet_url = print_listeners(&listeners);
     println!("==========================================================================");
-    if open_browser {
-        try_open_browser(&browser_url);
+    if let (true, Some(url)) = (open_browser, &wallet_url) {
+        try_open_browser(url);
     }
 
-    if let Err(err) = serve_gateway(listener, &data_dir) {
+    if let Err(err) = serve_gateway(listeners, &data_dir) {
         eprintln!("gateway error: {err}");
         process::exit(1);
+    }
+}
+
+/// Runs `--relay` or `--explorer` on its one public listener.
+#[allow(clippy::too_many_arguments)]
+fn serve_relay_or_explorer(
+    listener: TcpListener,
+    browser_url: &str,
+    relay_mode: bool,
+    public_network: xcr_consensus::NetworkProfile,
+    live_node_addr: Option<SocketAddr>,
+    data_dir: &std::path::Path,
+    mut custom_seeds: Vec<(String, SocketAddr)>,
+    open_browser: bool,
+) {
+    if relay_mode {
+        xcr_cli::set_cli_network(public_network);
+        let target_node = live_node_addr.unwrap_or_else(|| {
+            public_network
+                .seed_nodes()
+                .first()
+                .copied()
+                .unwrap_or("127.0.0.1:9500")
+                .parse()
+                .unwrap()
+        });
+        println!("==========================================================================");
+        println!(
+            "  Credits (∀ / XCR) — Payment relay ({})",
+            public_network.chain_id()
+        );
+        println!("  Passes signed payments on to : {target_node}");
+        println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
+        println!("==========================================================================");
+        if let Err(err) = xcr_gateway::relay::serve_relay(listener, target_node, data_dir) {
+            eprintln!("relay error: {err}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    if custom_seeds.is_empty() {
+        custom_seeds = explorer_seeds_for_network(public_network)
+            .map(|(name, addr)| (name.to_owned(), addr.parse().unwrap()))
+            .collect();
+    }
+    println!("==========================================================================");
+    println!(
+        "  Credits (∀ / XCR) — Live Explorer ({})",
+        public_network.chain_id()
+    );
+    println!("  Gateway Build: {}", xcr_types::FULL_VERSION);
+    println!("  Listening on : {browser_url}");
+    println!("==========================================================================");
+    if open_browser {
+        try_open_browser(browser_url);
+    }
+    if let Err(err) = serve_explorer_for_network(listener, custom_seeds, public_network) {
+        eprintln!("explorer error: {err}");
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wallet_page_binds_only_to_a_loopback_ip_address() {
+        for ok in [
+            "127.0.0.1:8081",
+            "127.0.0.1:0",
+            "127.9.9.9:8081",
+            "[::1]:8081",
+        ] {
+            assert_eq!(wallet_bind_problem(ok), None, "{ok}");
+        }
+        for bad in [
+            "0.0.0.0:8081",
+            "[::]:8081",
+            "192.168.1.20:8081",
+            "10.0.0.5:8081",
+            "203.0.113.9:8081",
+            "[2001:db8::1]:8081",
+            // IPv4 reached through IPv6 is not what `127.0.0.1` binds.
+            "[::ffff:127.0.0.1]:8081",
+            // Names are looked up, and a lookup can answer anything.
+            "localhost:8081",
+            "wallet.example:8081",
+            "127.0.0.1",
+            "8081",
+            "",
+        ] {
+            assert!(wallet_bind_problem(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_wallet_listener_is_off_unless_asked_for_and_never_the_public_one() {
+        let only_public = bind_gateway_listeners(Some("127.0.0.1:0"), None);
+        assert!(only_public.public_addr().is_some());
+        assert_eq!(only_public.wallet_addr(), None);
+
+        let only_wallet = bind_gateway_listeners(None, Some("127.0.0.1:0"));
+        assert_eq!(only_wallet.public_addr(), None);
+        assert!(only_wallet.wallet_addr().unwrap().ip().is_loopback());
+
+        let both = bind_gateway_listeners(Some("0.0.0.0:0"), Some("127.0.0.1:0"));
+        let (public, wallet) = (both.public_addr().unwrap(), both.wallet_addr().unwrap());
+        assert!(wallet.ip().is_loopback());
+        assert_ne!(public.port(), wallet.port());
     }
 }

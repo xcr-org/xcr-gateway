@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,7 @@ use self::request::{body_string_param, body_u8_param, parse_amount_or_chips, req
 use self::unlock_limiter::UnlockRateLimiter;
 use crate::http_guard::Endpoint;
 use crate::jsonrpc::handle_jsonrpc_post;
-use crate::server::{Incoming, Intake};
+use crate::server::{GatewayListeners, Incoming, Intake};
 use crate::webhook::EMBED_CHECKOUT_JS;
 use crate::{check_csrf_request_allowed, http_guard, json_escape, percent_decode, query_param};
 
@@ -98,15 +98,18 @@ pub struct LiveGatewayOptions {
 
 /// Serves the Browser Wallet & Merchant POS Terminal connected to a live UDP `xcr-node` on
 /// `network`, whose keys the wallet uses ([`xcr_sdk::network_seed`]).
+///
+/// `listeners` says who is served ([`GatewayListeners`]): customers on a public socket, the
+/// owner on a loopback wallet socket, or both. Wallet routes exist only on the wallet socket.
 pub fn serve_live_wallet_gateway(
-    listener: TcpListener,
+    listeners: GatewayListeners,
     wallet_path: &Path,
     node_addr: SocketAddr,
     network_label: String,
     network: NetworkProfile,
 ) -> io::Result<()> {
     serve_live_wallet_gateway_with_password(
-        listener,
+        listeners,
         wallet_path,
         None,
         node_addr,
@@ -117,7 +120,7 @@ pub fn serve_live_wallet_gateway(
 
 /// Serves the Browser Wallet & Merchant POS Terminal with an optional initial `XCRENC01` passphrase.
 pub fn serve_live_wallet_gateway_with_password(
-    listener: TcpListener,
+    listeners: GatewayListeners,
     wallet_path: &Path,
     initial_password: Option<&str>,
     node_addr: SocketAddr,
@@ -125,7 +128,7 @@ pub fn serve_live_wallet_gateway_with_password(
     network: NetworkProfile,
 ) -> io::Result<()> {
     serve_live_wallet_gateway_full(
-        listener,
+        listeners,
         wallet_path,
         initial_password,
         node_addr,
@@ -143,7 +146,7 @@ pub fn serve_live_wallet_gateway_with_password(
 /// without serving anything.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_live_wallet_gateway_full(
-    listener: TcpListener,
+    listeners: GatewayListeners,
     wallet_path: &Path,
     initial_password: Option<&str>,
     node_addr: SocketAddr,
@@ -153,7 +156,7 @@ pub fn serve_live_wallet_gateway_full(
     webhook_secret: String,
 ) -> io::Result<()> {
     serve_live_wallet_gateway_with_options(
-        listener,
+        listeners,
         wallet_path,
         node_addr,
         network_label,
@@ -171,10 +174,11 @@ pub fn serve_live_wallet_gateway_full(
 /// checkout and webhooks, and any metered streams it sells.
 ///
 /// Returns `InvalidInput`, without serving anything, for a webhook secret that fails
-/// [`crate::webhook::check_webhook_secret`] or a stream resource that fails
-/// [`crate::agent_stream::StreamResource::validate`] or repeats a name.
+/// [`crate::webhook::check_webhook_secret`], a stream resource that fails
+/// [`crate::agent_stream::StreamResource::validate`] or repeats a name, or a wallet listener
+/// that is not bound to loopback ([`GatewayListeners`]).
 pub fn serve_live_wallet_gateway_with_options(
-    listener: TcpListener,
+    listeners: GatewayListeners,
     wallet_path: &Path,
     node_addr: SocketAddr,
     network_label: String,
@@ -223,11 +227,12 @@ pub fn serve_live_wallet_gateway_with_options(
     crate::relay::spawn_retry_thread(std::sync::Arc::clone(&relay_desk));
 
     gw.record_stream_income();
-    let intake = Intake::start(listener, 32_768)?;
+    let intake = Intake::start_gateway(listeners, 32_768)?;
     loop {
         let Incoming {
             request: req_text,
             peer: peer_addr,
+            surface,
             mut conn,
         } = intake.next();
         gw.record_stream_income();
@@ -237,34 +242,22 @@ pub fn serve_live_wallet_gateway_with_options(
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
-        let kind = http_guard::endpoint(method, path);
-        let mut extra_hdrs = Cow::Borrowed(http_guard::response_headers(kind));
-        if kind == Endpoint::Wallet
-            && let Some(why) =
-                http_guard::refuse_wallet_request_from(&req_text, Some(peer_addr.ip()))
-        {
-            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-            conn.respond(
-                "403 Forbidden",
-                "application/json",
-                &extra_hdrs,
-                body.as_bytes(),
-            );
-            continue;
-        }
-        if kind == Endpoint::Popup
-            && let Some(why) =
-                http_guard::refuse_popup_request_from(&req_text, Some(peer_addr.ip()))
-        {
-            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-            conn.respond(
-                "403 Forbidden",
-                "application/json",
-                http_guard::response_headers(Endpoint::Wallet),
-                body.as_bytes(),
-            );
-            continue;
-        }
+        // Which routes exist depends on the listener the request came in by: the public one
+        // has only the shop's (`http_guard::admit`).
+        let kind = match http_guard::admit(surface, method, path, &req_text, peer_addr.ip()) {
+            Ok(kind) => kind,
+            Err((status, why)) => {
+                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+                conn.respond(
+                    status,
+                    "application/json",
+                    http_guard::response_headers(surface, Endpoint::Wallet),
+                    body.as_bytes(),
+                );
+                continue;
+            }
+        };
+        let mut extra_hdrs = Cow::Borrowed(http_guard::response_headers(surface, kind));
         // Relaying signed payments spends nothing of this gateway's, so anyone may post: the
         // relay routes are public endpoints (`http_guard::endpoint`), passed by the check above.
         if path.starts_with("/api/relay") {
@@ -979,7 +972,7 @@ pub fn serve_live_wallet_gateway_with_options(
                     .insert(ch.challenge_id.clone(), ch.amount.bits());
                 extra_hdrs = Cow::Owned(format!(
                     "{}WWW-Authenticate: {}\r\n",
-                    http_guard::response_headers(kind),
+                    http_guard::response_headers(surface, kind),
                     ch.to_www_authenticate_header()
                 ));
                 (
@@ -1109,7 +1102,7 @@ pub fn serve_live_wallet_gateway_with_options(
                     Some(ch) => {
                         extra_hdrs = Cow::Owned(format!(
                             "{}WWW-Authenticate: {}\r\n",
-                            http_guard::response_headers(kind),
+                            http_guard::response_headers(surface, kind),
                             ch.to_www_authenticate_header()
                         ));
                         (

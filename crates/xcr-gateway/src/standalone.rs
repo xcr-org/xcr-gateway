@@ -7,7 +7,6 @@ mod runtime;
 
 use std::borrow::Cow;
 use std::io;
-use std::net::TcpListener;
 use std::path::Path;
 
 use xcr_consensus::EpochLifecycleEngine;
@@ -25,7 +24,7 @@ use crate::http::{
     check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode, query_param,
 };
 use crate::http_guard::{self, Endpoint};
-use crate::server::{Incoming, Intake};
+use crate::server::{GatewayListeners, Incoming, Intake};
 use crate::ui::WALLET_AND_POS_HTML;
 
 struct GatewayRuntime {
@@ -38,17 +37,19 @@ struct GatewayRuntime {
     clean_note: BlindedCommitment,
 }
 
-/// Starts the zero-dependency HTTP/1.1 Consumer Wallet & Merchant POS server on `listener`.
-pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
+/// Starts the zero-dependency HTTP/1.1 Consumer Wallet & Merchant POS server on `listeners`
+/// ([`GatewayListeners`]: the wallet page is served only on the loopback wallet listener).
+pub fn serve_gateway(listeners: GatewayListeners, data_dir: &Path) -> io::Result<()> {
     let mut rt = GatewayRuntime::open(data_dir)?;
     let csrf_token = generate_csrf_token();
     let rendered_wallet_html = WALLET_AND_POS_HTML.replace("__XCR_CSRF_TOKEN__", &csrf_token);
 
-    let intake = Intake::start(listener, 16_384)?;
+    let intake = Intake::start_gateway(listeners, 16_384)?;
     loop {
         let Incoming {
             request: req_text,
             peer: peer_addr,
+            surface,
             mut conn,
         } = intake.next();
         let first_line = req_text.lines().next().unwrap_or("");
@@ -57,21 +58,20 @@ pub fn serve_gateway(listener: TcpListener, data_dir: &Path) -> io::Result<()> {
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
-        let kind = http_guard::endpoint(method, path);
-        let extra_hdrs = http_guard::response_headers(kind);
-        if kind == Endpoint::Wallet
-            && let Some(why) =
-                http_guard::refuse_wallet_request_from(&req_text, Some(peer_addr.ip()))
-        {
-            let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
-            conn.respond(
-                "403 Forbidden",
-                "application/json",
-                extra_hdrs,
-                body.as_bytes(),
-            );
-            continue;
-        }
+        let kind = match http_guard::admit(surface, method, path, &req_text, peer_addr.ip()) {
+            Ok(kind) => kind,
+            Err((status, why)) => {
+                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+                conn.respond(
+                    status,
+                    "application/json",
+                    http_guard::response_headers(surface, Endpoint::Wallet),
+                    body.as_bytes(),
+                );
+                continue;
+            }
+        };
+        let extra_hdrs = http_guard::response_headers(surface, kind);
         if method == "POST"
             && kind == Endpoint::Wallet
             && !check_csrf_request_allowed(&req_text, &csrf_token)
@@ -278,7 +278,7 @@ mod tests {
     use std::env;
     use std::fs;
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
 
     use crate::http::{http_request, http_request_with_token};
@@ -293,7 +293,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_dir = dir.clone();
-        let handle = thread::spawn(move || serve_gateway(listener, &srv_dir).unwrap());
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let public_addr = public.local_addr().unwrap();
+        let listeners = GatewayListeners::both(public, listener);
+        let handle = thread::spawn(move || serve_gateway(listeners, &srv_dir).unwrap());
 
         let (code_ui, html) = http_request(addr, "GET", "/").unwrap();
         assert_eq!(code_ui, 200);
@@ -356,12 +359,13 @@ mod tests {
         evil.read_to_string(&mut evil_resp).unwrap();
         assert!(evil_resp.starts_with("HTTP/1.1 403 Forbidden"));
 
-        // Another site can read the shop endpoints but not the wallet's.
-        let cross_site_get = |target: &str| {
-            let mut s = TcpStream::connect(addr).unwrap();
+        // Another site can read the shop endpoints on the public listener. The wallet's are
+        // not there at all, and on the wallet listener other sites get nothing.
+        let cross_site_get = |to: std::net::SocketAddr, target: &str| {
+            let mut s = TcpStream::connect(to).unwrap();
             s.write_all(
                 format!(
-                    "GET {target} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+                    "GET {target} HTTP/1.1\r\nHost: {to}\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -370,17 +374,40 @@ mod tests {
             s.read_to_string(&mut resp).unwrap();
             resp
         };
-        for target in ["/", "/api/state", "/api/backup", "/api/history"] {
-            let resp = cross_site_get(target);
+        for target in [
+            "/",
+            "/api/state",
+            "/api/backup",
+            "/api/history",
+            "/api/invoice-uri?chips=100&invoice=WEB-1",
+        ] {
+            let resp = cross_site_get(addr, target);
             assert!(
                 resp.starts_with("HTTP/1.1 403 Forbidden"),
                 "{target}: {resp}"
             );
             assert!(!resp.contains("Access-Control-Allow-Origin"), "{target}");
         }
-        let shop = cross_site_get("/api/invoice-uri?chips=100&invoice=WEB-1");
+        let shop = cross_site_get(public_addr, "/api/invoice-uri?chips=100&invoice=WEB-1");
         assert!(shop.starts_with("HTTP/1.1 200 OK"), "{shop}");
         assert!(shop.contains("Access-Control-Allow-Origin: *"), "{shop}");
+
+        // The public listener has no wallet: not for a program on this computer (which is what
+        // every request behind a reverse proxy looks like), not with the session token.
+        for target in ["/", "/api/state", "/api/history", "/api/light-verify"] {
+            let (code, body) = http_request(public_addr, "GET", target).unwrap();
+            assert_eq!(code, 404, "{target}: {body}");
+            assert!(!body.contains(csrf), "{target}");
+        }
+        for target in [
+            "/api/pay?chips=1",
+            "/api/backup",
+            "/api/faucet",
+            "/api/shutdown",
+        ] {
+            let (code, body) = http_request_with_token(public_addr, "POST", target, csrf).unwrap();
+            assert_eq!(code, 404, "{target}: {body}");
+        }
 
         let _ = http_request_with_token(addr, "POST", "/api/shutdown", csrf).unwrap();
         handle.join().unwrap();
@@ -396,7 +423,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_dir = dir.clone();
-        let handle = thread::spawn(move || serve_gateway(listener, &srv_dir).unwrap());
+        let listeners = GatewayListeners::wallet_only(listener);
+        let handle = thread::spawn(move || serve_gateway(listeners, &srv_dir).unwrap());
 
         let (_, html) = http_request(addr, "GET", "/").unwrap();
         let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();

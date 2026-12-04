@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Taking connections off the gateway's listener.
+//! Taking connections off the gateway's listeners.
+//!
+//! A gateway has up to two listeners ([`GatewayListeners`]), each its own socket: the **public**
+//! one for a shop's customers and the **wallet** one for the wallet's owner. Every request is
+//! marked with the one it came in by ([`Surface`]), and `crate::http_guard::admit` serves the
+//! wallet's routes only to requests marked [`Surface::Wallet`].
 //!
 //! The gateway answers its requests one at a time, on one thread, because they all work on one
 //! wallet. That thread must never wait for a client: one that connects and then sends its
@@ -30,6 +35,87 @@ use crate::http::{
     read_http_request_within, write_all_within,
 };
 
+/// Which listener a request came in by. It decides what the request may reach
+/// (`crate::http_guard::admit`), and nothing in the request itself can change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Surface {
+    /// The public listener: the shop's customers, from anywhere, often through a reverse proxy.
+    Public,
+    /// The wallet listener: the wallet's owner, on this computer.
+    Wallet,
+}
+
+/// The sockets a gateway serves: a public one, a wallet one, or both. They are never the same
+/// socket.
+///
+/// - The **public** listener serves only what a shop gives its customers: checkout, receipts,
+///   `HTTP 402`, metered streams, the relay desk. It may be bound to any address and put behind
+///   a reverse proxy. No wallet route exists on it: the wallet page, balances, history, recovery
+///   words, sending, `/rpc` and `/mcp` all answer `404` there, whatever the request says about
+///   where it came from.
+/// - The **wallet** listener serves the wallet page and everything it uses. It must be bound to
+///   a loopback address (`127.0.0.1` or `::1`); a gateway refuses to start otherwise. It is the
+///   only way to reach the wallet, so a gateway without one has no wallet page at all.
+///
+/// A reverse proxy makes every request arrive from this computer, often with a `Host` of
+/// `127.0.0.1`, so neither can tell a customer from the owner. Which socket a request arrived
+/// on can, and a proxy pointed at the public port has no path to the wallet.
+#[derive(Debug)]
+pub struct GatewayListeners {
+    public: Option<TcpListener>,
+    wallet: Option<TcpListener>,
+}
+
+impl GatewayListeners {
+    /// A gateway for customers only, with no wallet page.
+    pub fn public_only(public: TcpListener) -> Self {
+        Self {
+            public: Some(public),
+            wallet: None,
+        }
+    }
+
+    /// A gateway for its owner only (a personal wallet). `wallet` must be bound to loopback.
+    pub fn wallet_only(wallet: TcpListener) -> Self {
+        Self {
+            public: None,
+            wallet: Some(wallet),
+        }
+    }
+
+    /// A shop's gateway and its owner's wallet page, each on its own socket. `wallet` must be
+    /// bound to loopback.
+    pub fn both(public: TcpListener, wallet: TcpListener) -> Self {
+        Self {
+            public: Some(public),
+            wallet: Some(wallet),
+        }
+    }
+
+    /// The address of the public listener, if there is one.
+    pub fn public_addr(&self) -> Option<SocketAddr> {
+        self.public.as_ref().and_then(|l| l.local_addr().ok())
+    }
+
+    /// The address of the wallet listener, if there is one.
+    pub fn wallet_addr(&self) -> Option<SocketAddr> {
+        self.wallet.as_ref().and_then(|l| l.local_addr().ok())
+    }
+
+    /// `InvalidInput` for a wallet listener that is not bound to a loopback address.
+    fn check(&self) -> io::Result<()> {
+        if let Some(wallet) = &self.wallet
+            && !wallet.local_addr()?.ip().to_canonical().is_loopback()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the wallet listener must be bound to a loopback address (127.0.0.1 or ::1)",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// How many connections a listener serves at once, and how long each may take.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IntakeLimits {
@@ -57,6 +143,14 @@ impl IntakeLimits {
             header_within: HEADER_DEADLINE,
             request_within: REQUEST_DEADLINE,
             write_within: WRITE_DEADLINE,
+        }
+    }
+
+    /// The same for the wallet listener, which has one user: fewer connections.
+    fn for_wallet(max_request_bytes: usize) -> Self {
+        Self {
+            max_connections: 32,
+            ..Self::new(max_request_bytes)
         }
     }
 }
@@ -204,16 +298,22 @@ pub(crate) struct Incoming {
     /// The raw request: head, blank line, body.
     pub request: String,
     pub peer: SocketAddr,
+    /// The listener it came in by.
+    pub surface: Surface,
     pub conn: Conn,
 }
 
 #[derive(Default)]
 struct QueueState {
-    waiting: VecDeque<Incoming>,
+    wallet: VecDeque<Incoming>,
+    public: VecDeque<Incoming>,
     closed: bool,
 }
 
-/// Requests read and waiting for the gateway's thread. Never longer than the connection limit.
+/// Requests read and waiting for the gateway's thread. Never longer than the connection limits.
+///
+/// The owner's requests go first: however many customers are waiting, the wallet page stays
+/// usable.
 #[derive(Default)]
 struct Queue {
     state: Mutex<QueueState>,
@@ -225,7 +325,10 @@ impl Queue {
     fn push(&self, incoming: Incoming) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !s.closed {
-            s.waiting.push_back(incoming);
+            match incoming.surface {
+                Surface::Wallet => s.wallet.push_back(incoming),
+                Surface::Public => s.public.push_back(incoming),
+            }
             self.ready.notify_one();
         }
     }
@@ -233,7 +336,7 @@ impl Queue {
     fn pop(&self) -> Incoming {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(incoming) = s.waiting.pop_front() {
+            if let Some(incoming) = s.wallet.pop_front().or_else(|| s.public.pop_front()) {
                 return incoming;
             }
             s = self.ready.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -243,49 +346,99 @@ impl Queue {
     fn close(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.closed = true;
-        s.waiting.clear();
+        s.wallet.clear();
+        s.public.clear();
     }
 }
 
-/// A listener being served: its connections are read on their own threads, and the complete
-/// requests come out of [`Self::next`]. Dropping it stops listening and closes the listener.
-pub(crate) struct Intake {
-    queue: Arc<Queue>,
-    stop: Arc<AtomicBool>,
+/// One listener being served by its accept thread.
+struct Served {
     slots: Arc<Slots>,
     wake_addr: SocketAddr,
     acceptor: Option<thread::JoinHandle<()>>,
 }
 
+/// Listeners being served: their connections are read on their own threads, and the complete
+/// requests come out of [`Self::next`]. Dropping it stops listening and closes the listeners.
+pub(crate) struct Intake {
+    queue: Arc<Queue>,
+    stop: Arc<AtomicBool>,
+    served: Vec<Served>,
+}
+
 impl Intake {
-    /// Starts serving `listener` with the gateway's limits ([`IntakeLimits::new`]).
+    /// Starts serving one public `listener` with the gateway's limits ([`IntakeLimits::new`]).
     pub(crate) fn start(listener: TcpListener, max_request_bytes: usize) -> io::Result<Self> {
         Self::start_with(listener, IntakeLimits::new(max_request_bytes))
     }
 
     pub(crate) fn start_with(listener: TcpListener, limits: IntakeLimits) -> io::Result<Self> {
+        let mut intake = Self::idle();
+        intake.serve(listener, Surface::Public, limits)?;
+        Ok(intake)
+    }
+
+    /// Starts serving a gateway's listeners, each with its own connection limit, so that a
+    /// crowd at the public one cannot take the wallet's slots.
+    ///
+    /// `InvalidInput` if there is no listener at all, or the wallet one is not bound to loopback.
+    pub(crate) fn start_gateway(
+        listeners: GatewayListeners,
+        max_request_bytes: usize,
+    ) -> io::Result<Self> {
+        listeners.check()?;
+        if listeners.public.is_none() && listeners.wallet.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a gateway needs a public listener, a wallet listener, or both",
+            ));
+        }
+        let mut intake = Self::idle();
+        if let Some(wallet) = listeners.wallet {
+            let limits = IntakeLimits::for_wallet(max_request_bytes);
+            intake.serve(wallet, Surface::Wallet, limits)?;
+        }
+        if let Some(public) = listeners.public {
+            let limits = IntakeLimits::new(max_request_bytes);
+            intake.serve(public, Surface::Public, limits)?;
+        }
+        Ok(intake)
+    }
+
+    fn idle() -> Self {
+        Self {
+            queue: Arc::new(Queue::default()),
+            stop: Arc::new(AtomicBool::new(false)),
+            served: Vec::new(),
+        }
+    }
+
+    fn serve(
+        &mut self,
+        listener: TcpListener,
+        surface: Surface,
+        limits: IntakeLimits,
+    ) -> io::Result<()> {
         // The listener may have been made non-blocking by whoever bound it.
         listener.set_nonblocking(false)?;
         let wake_addr = wake_address(listener.local_addr()?);
-        let queue = Arc::new(Queue::default());
-        let stop = Arc::new(AtomicBool::new(false));
         let slots = Slots::new(&limits);
         let acceptor = {
-            let (queue, stop, slots) = (Arc::clone(&queue), Arc::clone(&stop), Arc::clone(&slots));
+            let (queue, stop) = (Arc::clone(&self.queue), Arc::clone(&self.stop));
+            let slots = Arc::clone(&slots);
             thread::Builder::new()
                 .name("xcr-http-accept".into())
-                .spawn(move || accept_loop(&listener, limits, &queue, &stop, &slots))?
+                .spawn(move || accept_loop(&listener, surface, limits, &queue, &stop, &slots))?
         };
-        Ok(Self {
-            queue,
-            stop,
+        self.served.push(Served {
             slots,
             wake_addr,
             acceptor: Some(acceptor),
-        })
+        });
+        Ok(())
     }
 
-    /// The next complete request, waiting for one if need be.
+    /// The next complete request, waiting for one if need be. The wallet listener's come first.
     pub(crate) fn next(&self) -> Incoming {
         self.queue.pop()
     }
@@ -293,7 +446,7 @@ impl Intake {
     /// Connections open right now.
     #[cfg(test)]
     fn open_connections(&self) -> usize {
-        self.slots.open()
+        self.served.iter().map(|s| s.slots.open()).sum()
     }
 }
 
@@ -301,16 +454,21 @@ impl Drop for Intake {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.queue.close();
-        // The accept thread is waiting in `accept`: a connection of our own wakes it, and it
-        // then sees `stop` and closes the listener.
-        let woke = TcpStream::connect_timeout(&self.wake_addr, Duration::from_secs(1)).is_ok();
-        if let Some(acceptor) = self.acceptor.take()
-            && woke
-        {
-            let _ = acceptor.join();
+        for served in &mut self.served {
+            // The accept thread is waiting in `accept`: a connection of our own wakes it, and
+            // it then sees `stop` and closes the listener.
+            let woke =
+                TcpStream::connect_timeout(&served.wake_addr, Duration::from_secs(1)).is_ok();
+            if let Some(acceptor) = served.acceptor.take()
+                && woke
+            {
+                let _ = acceptor.join();
+            }
         }
         // Let answers already on their way (the one to `POST /api/shutdown`, say) be written.
-        self.slots.wait_until_idle(Duration::from_secs(2));
+        for served in &self.served {
+            served.slots.wait_until_idle(Duration::from_secs(2));
+        }
     }
 }
 
@@ -327,6 +485,7 @@ fn wake_address(local: SocketAddr) -> SocketAddr {
 
 fn accept_loop(
     listener: &TcpListener,
+    surface: Surface,
     limits: IntakeLimits,
     queue: &Arc<Queue>,
     stop: &AtomicBool,
@@ -354,13 +513,19 @@ fn accept_loop(
             .name("xcr-http-conn".into())
             .spawn(move || {
                 let _permit = permit;
-                serve_connection(stream, peer, limits, &queue);
+                serve_connection(stream, peer, surface, limits, &queue);
             });
     }
 }
 
 /// One connection, on its own thread: read the request, queue it, write the answer.
-fn serve_connection(mut stream: TcpStream, peer: SocketAddr, limits: IntakeLimits, queue: &Queue) {
+fn serve_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    surface: Surface,
+    limits: IntakeLimits,
+    queue: &Queue,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let request = match read_http_request_within(
@@ -384,6 +549,7 @@ fn serve_connection(mut stream: TcpStream, peer: SocketAddr, limits: IntakeLimit
     queue.push(Incoming {
         request,
         peer,
+        surface,
         conn: Conn { reply: Some(reply) },
     });
     // Waits for the gateway's thread, which may be busy with the requests before this one.
@@ -627,8 +793,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let intake = Intake::start_with(listener, limits()).unwrap();
         let client = thread::spawn(move || get(addr, "/stream"));
-        let Incoming { conn, peer, .. } = intake.next();
+        let Incoming {
+            conn,
+            peer,
+            surface,
+            ..
+        } = intake.next();
         assert!(peer.ip().is_loopback());
+        assert_eq!(surface, Surface::Public);
         conn.take_over(|mut stream| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nstreamed");
         });
@@ -643,5 +815,101 @@ mod tests {
         assert!(TcpStream::connect_timeout(&addr, MS(500)).is_err());
         // The port is free again.
         TcpListener::bind(addr).unwrap();
+    }
+
+    #[test]
+    fn each_request_is_marked_with_the_listener_it_came_in_by_and_the_wallet_goes_first() {
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wallet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listeners = GatewayListeners::both(public, wallet);
+        let (public_addr, wallet_addr) = (
+            listeners.public_addr().unwrap(),
+            listeners.wallet_addr().unwrap(),
+        );
+        assert_ne!(public_addr, wallet_addr);
+        let intake = Intake::start_gateway(listeners, 8_192).unwrap();
+
+        // Three customers are waiting when the owner's request arrives.
+        let clients: Vec<_> = (0..3)
+            .map(|i| thread::spawn(move || get(public_addr, &format!("/customer-{i}"))))
+            .collect();
+        thread::sleep(MS(200));
+        // What the request claims (a `Host` naming the other listener) changes nothing.
+        let owner = thread::spawn(move || {
+            let mut s = TcpStream::connect(wallet_addr).unwrap();
+            s.write_all(format!("GET /owner HTTP/1.1\r\nHost: {public_addr}\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        thread::sleep(MS(200));
+
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let Incoming {
+                request,
+                surface,
+                mut conn,
+                ..
+            } = intake.next();
+            let target = request.split(' ').nth(1).unwrap().to_owned();
+            order.push((surface, target.starts_with("/owner")));
+            conn.respond(
+                "200 OK",
+                "text/plain",
+                "",
+                format!("{surface:?}").as_bytes(),
+            );
+        }
+        assert_eq!(
+            order,
+            [
+                (Surface::Wallet, true),
+                (Surface::Public, false),
+                (Surface::Public, false),
+                (Surface::Public, false)
+            ]
+        );
+        assert!(owner.join().unwrap().ends_with("Wallet"));
+        for c in clients {
+            assert!(c.join().unwrap().ends_with("Public"));
+        }
+    }
+
+    #[test]
+    fn the_wallet_listener_must_be_on_loopback_and_a_gateway_needs_a_listener() {
+        let err = |listeners| match Intake::start_gateway(listeners, 8_192) {
+            Err(e) => e,
+            Ok(_) => panic!("started"),
+        };
+        for exposed in ["0.0.0.0:0", "[::]:0"] {
+            // Not every machine has IPv6.
+            let Ok(wallet) = TcpListener::bind(exposed) else {
+                continue;
+            };
+            let e = err(GatewayListeners::wallet_only(wallet));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{exposed}");
+            assert!(e.to_string().contains("loopback"), "{e}");
+            let public = TcpListener::bind("127.0.0.1:0").unwrap();
+            let wallet = TcpListener::bind(exposed).unwrap();
+            let e = err(GatewayListeners::both(public, wallet));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{exposed}");
+        }
+        let none = GatewayListeners {
+            public: None,
+            wallet: None,
+        };
+        assert_eq!(err(none).kind(), io::ErrorKind::InvalidInput);
+
+        // The public one may be bound anywhere; the wallet one to either loopback.
+        let any = TcpListener::bind("0.0.0.0:0").unwrap();
+        drop(Intake::start_gateway(GatewayListeners::public_only(any), 8_192).unwrap());
+        for loopback in ["127.0.0.1:0", "127.0.0.2:0", "[::1]:0"] {
+            let Ok(wallet) = TcpListener::bind(loopback) else {
+                continue;
+            };
+            drop(Intake::start_gateway(GatewayListeners::wallet_only(wallet), 8_192).unwrap());
+        }
     }
 }

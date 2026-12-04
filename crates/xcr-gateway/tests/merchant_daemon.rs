@@ -105,7 +105,7 @@ fn start_gateway(shop: &Path, node: SocketAddr) -> SocketAddr {
     let shop_path = shop.to_path_buf();
     std::thread::spawn(move || {
         let _ = serve_live_wallet_gateway(
-            listener,
+            xcr_gateway::GatewayListeners::wallet_only(listener),
             &shop_path,
             node,
             "practice".into(),

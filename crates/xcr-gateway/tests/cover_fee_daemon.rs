@@ -120,7 +120,7 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     let shop_path = shop.clone();
     std::thread::spawn(move || {
         let _ = serve_live_wallet_gateway(
-            listener,
+            xcr_gateway::GatewayListeners::wallet_only(listener),
             &shop_path,
             node,
             "practice".into(),
@@ -224,7 +224,7 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     let shop_path = shop.clone();
     std::thread::spawn(move || {
         let _ = serve_live_wallet_gateway(
-            listener,
+            xcr_gateway::GatewayListeners::wallet_only(listener),
             &shop_path,
             node,
             "practice".into(),

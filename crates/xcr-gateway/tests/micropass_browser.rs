@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::{env, fs, thread};
 
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_gateway::GatewayListeners;
 use xcr_gateway::http_exchange;
 use xcr_gateway::live_wallet::serve_live_wallet_gateway;
 use xcr_net::NodeRpcResponse;
@@ -80,11 +81,19 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
     }
 }
 
-fn start_gateway(wallet: &Path, node: SocketAddr) -> SocketAddr {
+/// The shop's gateway (a public listener, no wallet page) or the visitor's (a wallet listener).
+fn start_gateway(wallet: &Path, node: SocketAddr, public: bool) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let w = wallet.to_path_buf();
-    thread::spawn(move || serve_live_wallet_gateway(listener, &w, node, "practice".into(), DEVNET));
+    let listeners = if public {
+        GatewayListeners::public_only(listener)
+    } else {
+        GatewayListeners::wallet_only(listener)
+    };
+    thread::spawn(move || {
+        serve_live_wallet_gateway(listeners, &w, node, "practice".into(), DEVNET)
+    });
     addr
 }
 
@@ -277,8 +286,8 @@ fn the_micropass_works_in_a_real_browser() {
     let visitor_wallet = dir.join("visitor.wallet");
     cli_init_wallet(&shop_wallet, [0xD1; 32], node).unwrap();
     cli_init_wallet(&visitor_wallet, [0xD2; 32], node).unwrap();
-    let shop = start_gateway(&shop_wallet, node);
-    let wallet = start_gateway(&visitor_wallet, node);
+    let shop = start_gateway(&shop_wallet, node, true);
+    let wallet = start_gateway(&visitor_wallet, node, false);
     let sites: Vec<String> = (0..4)
         .map(|_| format!("http://{}", start_site(shop, wallet)))
         .collect();

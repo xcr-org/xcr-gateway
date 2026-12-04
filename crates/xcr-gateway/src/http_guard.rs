@@ -2,24 +2,32 @@
 
 //! Who may call which gateway endpoint, and from where.
 //!
-//! The gateway holds a wallet, and it listens on the same computer as the owner's web browser.
-//! Binding to `127.0.0.1` keeps other computers out, but not other web pages: any page open in
-//! the browser can send requests to `http://127.0.0.1:<port>`. So every request is sorted into one
-//! of two kinds:
+//! The gateway holds a wallet. Two kinds of caller reach it, and they come in by two different
+//! sockets (`crate::server::GatewayListeners`):
 //!
 //! - **Shop endpoints** ([`Endpoint::Shop`]) are meant for customers: the pay-button script, payment
 //!   requests, QR codes, checkout status, the pay button, `/.well-known/xcr-pay.json`, covered
 //!   fees, customer receipts (`POST /api/receipt`, `GET /api/receipt-key`), proof of reserves
 //!   (`GET /api/reserves`), plus the relay desk (`POST /api/relay`, `GET /api/relay-status`), which
 //!   passes on payments other people signed and holds no keys. They show only what a shop already
-//!   gives its customers, so any site may call them. They answer to any `Host`, because a shop may
-//!   serve them under its own domain.
+//!   gives its customers. On the **public listener** any site may call them, and they answer to
+//!   any `Host`, because a shop serves them under its own domain, usually through a reverse proxy.
 //! - **Wallet endpoints** ([`Endpoint::Wallet`]) are everything else: the wallet page, balances,
-//!   history, contacts, recovery words, sending, and `/rpc`. Only the wallet page itself (same
-//!   origin) and authenticated local callers may use them. They never carry a CORS header, a
-//!   browser request from another site is refused before anything runs ([`cross_site`]), the
-//!   `Host` header must name loopback or `localhost` ([`host_is_local`]), and every mutating
-//!   wallet `POST` requires the server's `X-XCR-CSRF` / `X-XCR-Token` header.
+//!   history, contacts, recovery words, sending, `/rpc` and `/mcp`. They exist only on the
+//!   **wallet listener**, which is bound to loopback. The public listener has no route to them
+//!   ([`admit`] answers `404` before anything is looked at), so nothing a request says about
+//!   itself, and nothing a proxy rewrites, can reach the wallet through it.
+//!
+//! The wallet listener is on the same computer as the owner's web browser, and binding to
+//! `127.0.0.1` keeps other computers out but not other web pages: any page open in the browser
+//! can send requests to `http://127.0.0.1:<port>`. So every request on the wallet listener, for
+//! a shop endpoint too, must come from this computer, name loopback or `localhost` in its `Host`
+//! ([`host_is_local`], which stops DNS rebinding), not come from another site ([`cross_site`]),
+//! and not have passed through a proxy ([`came_through_a_proxy`]). It never carries a CORS
+//! header, and every mutating wallet `POST` requires the server's `X-XCR-CSRF` / `X-XCR-Token`
+//! header.
+
+use crate::server::Surface;
 
 /// The kind of endpoint a request is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,18 +93,56 @@ pub(crate) fn endpoint(method: &str, path: &str) -> Endpoint {
     }
 }
 
-/// Extra response headers for `endpoint`.
-pub(crate) fn response_headers(endpoint: Endpoint) -> &'static str {
-    match endpoint {
-        Endpoint::Shop { cors: true } => {
+/// Decides whether a request may be served at all: `Ok` with the kind of endpoint it is for,
+/// or `Err` with the status and reason to answer instead.
+///
+/// On the public listener only shop endpoints exist. Everything else is `404`, the same answer
+/// as for a path the gateway has never heard of, and no header, `Host` or source address is
+/// consulted: there is no wallet behind that socket to argue one's way into.
+///
+/// On the wallet listener every request, for a shop endpoint too, must pass
+/// [`refuse_wallet_request_from`] (the micropass window: [`refuse_popup_request_from`]).
+pub(crate) fn admit(
+    surface: Surface,
+    method: &str,
+    path: &str,
+    raw_http: &str,
+    peer_ip: std::net::IpAddr,
+) -> Result<Endpoint, (&'static str, &'static str)> {
+    let kind = endpoint(method, path);
+    match (surface, kind) {
+        (Surface::Public, Endpoint::Shop { .. }) => Ok(kind),
+        (Surface::Public, Endpoint::Wallet | Endpoint::Popup) => {
+            Err(("404 Not Found", "not found"))
+        }
+        (Surface::Wallet, Endpoint::Popup) => {
+            match refuse_popup_request_from(raw_http, Some(peer_ip)) {
+                Some(why) => Err(("403 Forbidden", why)),
+                None => Ok(kind),
+            }
+        }
+        (Surface::Wallet, Endpoint::Shop { .. } | Endpoint::Wallet) => {
+            match refuse_wallet_request_from(raw_http, Some(peer_ip)) {
+                Some(why) => Err(("403 Forbidden", why)),
+                None => Ok(kind),
+            }
+        }
+    }
+}
+
+/// Extra response headers for `endpoint` served on `surface`. Only the public listener ever
+/// sends `Access-Control-Allow-Origin`.
+pub(crate) fn response_headers(surface: Surface, endpoint: Endpoint) -> &'static str {
+    match (surface, endpoint) {
+        (Surface::Public, Endpoint::Shop { cors: true }) => {
             "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         }
-        Endpoint::Shop { cors: false } | Endpoint::Wallet => {
+        (_, Endpoint::Shop { .. } | Endpoint::Wallet) => {
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         }
         // No page may frame the micropass window (a framed Pay button can be clicked through),
         // it loads nothing from anywhere, talks only to this gateway, and sends no referrer.
-        Endpoint::Popup => {
+        (_, Endpoint::Popup) => {
             "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n"
         }
     }
@@ -180,8 +226,32 @@ fn is_port(s: &str) -> bool {
     !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Checks both the TCP peer IP (when provided) and HTTP headers so reverse-proxied or `0.0.0.0`
-/// bindings never expose owner-only wallet endpoints even if a remote client spoofs `Host: 127.0.0.1`.
+/// The headers a reverse proxy adds to what it passes on.
+const PROXY_HEADERS: [&str; 7] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-real-ip",
+    "via",
+];
+
+/// True if the request says it was passed on by a proxy.
+///
+/// Behind a proxy on this computer every request arrives from loopback, and many proxies set
+/// `Host` to the address they forward to, so such a request looks exactly like the owner's.
+/// What keeps the wallet from a proxy is that it has a listener of its own
+/// (`crate::server::GatewayListeners`). This is a second line for an owner who points a proxy
+/// at that listener anyway: not every proxy adds these headers, so it catches a mistake, not an
+/// attacker, and nothing relies on it.
+pub(crate) fn came_through_a_proxy(raw_http: &str) -> bool {
+    PROXY_HEADERS.iter().any(|h| header(raw_http, h).is_some())
+}
+
+/// Whether a request on the wallet listener must be refused: it must come from this computer
+/// (the TCP peer, when provided), name loopback in `Host`, not come through a proxy, and not
+/// come from another site.
 pub(crate) fn refuse_wallet_request_from(
     raw_http: &str,
     peer_ip: Option<std::net::IpAddr>,
@@ -198,11 +268,16 @@ pub(crate) fn refuse_wallet_request_from(
             "The wallet answers only at loopback or localhost, for example http://127.0.0.1:8080.",
         );
     }
+    if came_through_a_proxy(raw_http) {
+        return Some(PROXIED);
+    }
     if cross_site(raw_http) {
         return Some("Only the wallet's own page can use this. Other websites can't.");
     }
     None
 }
+
+const PROXIED: &str = "The wallet is not served through a proxy. Open it on this computer at its own address (--wallet-http), and point the proxy at the public address (--http).";
 
 /// Whether a request for the micropass window ([`Endpoint::Popup`]) must be refused.
 ///
@@ -224,6 +299,9 @@ pub(crate) fn refuse_popup_request_from(
         return Some(
             "The wallet answers only at loopback or localhost, for example http://127.0.0.1:8080.",
         );
+    }
+    if came_through_a_proxy(raw_http) {
+        return Some(PROXIED);
     }
     if !cross_site(raw_http) {
         return None;
@@ -314,11 +392,167 @@ mod tests {
             assert_eq!(endpoint("GET", p), Endpoint::Wallet, "{p}");
             assert_eq!(endpoint("POST", p), Endpoint::Wallet, "{p}");
         }
-        assert!(!response_headers(Endpoint::Popup).contains("Access-Control"));
-        assert!(response_headers(Endpoint::Popup).contains("frame-ancestors 'none'"));
         assert_eq!(endpoint("OPTIONS", "/rpc"), Endpoint::Wallet);
-        assert!(!response_headers(Endpoint::Wallet).contains("Access-Control"));
-        assert!(!response_headers(Endpoint::Shop { cors: false }).contains("Access-Control"));
+        assert_eq!(endpoint("POST", "/mcp"), Endpoint::Wallet);
+        for surface in [Surface::Public, Surface::Wallet] {
+            let popup = response_headers(surface, Endpoint::Popup);
+            assert!(!popup.contains("Access-Control"));
+            assert!(popup.contains("frame-ancestors 'none'"));
+            assert!(!response_headers(surface, Endpoint::Wallet).contains("Access-Control"));
+            assert!(
+                !response_headers(surface, Endpoint::Shop { cors: false })
+                    .contains("Access-Control")
+            );
+        }
+        // Only the public listener tells other sites they may read an answer.
+        let cors = Endpoint::Shop { cors: true };
+        assert!(response_headers(Surface::Public, cors).contains("Access-Control-Allow-Origin: *"));
+        assert!(!response_headers(Surface::Wallet, cors).contains("Access-Control"));
+    }
+
+    /// Every way a request can dress itself up as the owner's.
+    fn owner_lookalikes() -> Vec<String> {
+        let mut out = vec![String::new()];
+        for host in [
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "[::1]:8080",
+            "127.0.0.1",
+        ] {
+            let h = format!("Host: {host}\r\n");
+            out.push(h.clone());
+            out.push(format!("{h}Sec-Fetch-Site: same-origin\r\n"));
+            out.push(format!("{h}Sec-Fetch-Site: none\r\n"));
+            out.push(format!(
+                "{h}Origin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nX-XCR-CSRF: 00000000000000000000000000000000\r\n"
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn the_public_listener_has_no_route_to_the_wallet_whatever_the_request_says() {
+        let wallet_routes = [
+            ("GET", "/"),
+            ("GET", "/api/state"),
+            ("GET", "/api/history"),
+            ("GET", "/api/contacts"),
+            ("GET", "/api/receipts"),
+            ("GET", "/api/subs"),
+            ("GET", "/api/backup"),
+            ("GET", "/api/light-verify"),
+            ("GET", "/api/micropass/sites"),
+            ("GET", "/micropass"),
+            ("POST", "/rpc"),
+            ("POST", "/mcp"),
+            ("POST", "/api/pay"),
+            ("POST", "/api/pay-multi"),
+            ("POST", "/api/backup"),
+            ("POST", "/api/export-mnemonic"),
+            ("POST", "/api/recover"),
+            ("POST", "/api/wallet/unlock"),
+            ("POST", "/api/wallet/lock"),
+            ("POST", "/api/cold/sign"),
+            ("POST", "/api/multisig/sign"),
+            ("POST", "/api/shamir/split"),
+            ("POST", "/api/htlc/lock"),
+            ("POST", "/api/refund"),
+            ("POST", "/api/voucher/create"),
+            ("POST", "/api/micropass/confirm"),
+            ("POST", "/api/shutdown"),
+            ("OPTIONS", "/rpc"),
+            ("GET", "/no/such/path"),
+            ("DELETE", "/api/invoice-uri"),
+        ];
+        // From this computer (as every request behind a reverse proxy is) and from elsewhere.
+        for peer in ["127.0.0.1", "::1", "203.0.113.9"] {
+            let peer = peer.parse().unwrap();
+            for headers in owner_lookalikes() {
+                for (method, path) in wallet_routes {
+                    let raw = format!("{method} {path} HTTP/1.1\r\n{headers}\r\n");
+                    assert_eq!(
+                        admit(Surface::Public, method, path, &raw, peer),
+                        Err(("404 Not Found", "not found")),
+                        "{method} {path} from {peer} with {headers:?}"
+                    );
+                }
+            }
+        }
+        // What customers use is served there to anyone, under any Host.
+        let anyone = "203.0.113.9".parse().unwrap();
+        let raw = "GET /api/invoice-uri HTTP/1.1\r\nHost: shop.example\r\nOrigin: https://blog.example\r\nSec-Fetch-Site: cross-site\r\nX-Forwarded-For: 198.51.100.4\r\n\r\n";
+        for p in SHOP_GETS.iter().chain(&STREAM_GETS) {
+            assert!(admit(Surface::Public, "GET", p, raw, anyone).is_ok(), "{p}");
+        }
+        for p in ["/api/receipt", "/api/cover-fee", "/api/relay"]
+            .iter()
+            .chain(&STREAM_POSTS)
+        {
+            assert!(
+                admit(Surface::Public, "POST", p, raw, anyone).is_ok(),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wallet_listener_serves_this_computer_only_and_never_through_a_proxy() {
+        let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let h = "Host: 127.0.0.1:8081\r\n";
+        let admit_get = |path: &str, headers: &str, peer| {
+            let raw = format!("GET {path} HTTP/1.1\r\n{headers}\r\n");
+            admit(Surface::Wallet, "GET", path, &raw, peer)
+        };
+        // The owner: the wallet page, a program on this computer, and the shop endpoints the
+        // page itself uses.
+        for path in [
+            "/",
+            "/api/state",
+            "/api/qr.svg",
+            "/api/invoice-uri",
+            "/micropass",
+        ] {
+            assert!(admit_get(path, h, local).is_ok(), "{path}");
+            let same = format!("{h}Sec-Fetch-Site: same-origin\r\n");
+            assert!(admit_get(path, &same, local).is_ok(), "{path}");
+        }
+        // Another site in the owner's browser gets nothing, not even a shop endpoint: on a
+        // personal wallet that would tell any web page the owner's receive code.
+        let other_site =
+            format!("{h}Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n");
+        for path in [
+            "/",
+            "/api/state",
+            "/api/qr.svg",
+            "/api/invoice-uri",
+            "/api/receipt-key",
+        ] {
+            assert_eq!(
+                admit_get(path, &other_site, local).map_err(|e| e.0),
+                Err("403 Forbidden"),
+                "{path}"
+            );
+        }
+        // A rebound DNS name, another machine, and a request a proxy passed on.
+        assert!(admit_get("/api/state", "Host: evil.example:8081\r\n", local).is_err());
+        assert!(admit_get("/api/qr.svg", "Host: shop.example\r\n", local).is_err());
+        assert!(admit_get("/api/state", h, "192.168.1.9".parse().unwrap()).is_err());
+        for proxy_header in [
+            "X-Forwarded-For: 203.0.113.9",
+            "x-forwarded-for: 203.0.113.9",
+            "X-Forwarded-Host: shop.example",
+            "X-Forwarded-Proto: https",
+            "X-Forwarded-Port: 443",
+            "X-Real-IP: 203.0.113.9",
+            "Forwarded: for=203.0.113.9;proto=https",
+            "Via: 1.1 proxy",
+        ] {
+            for path in ["/", "/api/state", "/api/qr.svg", "/micropass"] {
+                let err = admit_get(path, &format!("{h}{proxy_header}\r\n"), local).unwrap_err();
+                assert_eq!(err.0, "403 Forbidden", "{proxy_header} {path}");
+                assert!(err.1.contains("proxy"), "{proxy_header} {path}");
+            }
+        }
     }
 
     #[test]

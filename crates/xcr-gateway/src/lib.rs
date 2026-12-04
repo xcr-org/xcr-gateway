@@ -52,6 +52,7 @@ pub(crate) use http::{
     check_csrf_request_allowed, generate_csrf_token, json_escape, percent_decode, query_param,
     write_http_response,
 };
+pub use server::GatewayListeners;
 pub use standalone::serve_gateway;
 
 /// `GET /api/backup` used to answer with the recovery words; now it only says how to ask.

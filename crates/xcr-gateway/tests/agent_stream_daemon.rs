@@ -245,8 +245,9 @@ fn start_seller_of(
         ..LiveGatewayOptions::default()
     };
     std::thread::spawn(move || {
+        // The seller's gateway: streams are sold on the public listener, to anyone.
         let _ = serve_live_wallet_gateway_with_options(
-            listener,
+            xcr_gateway::GatewayListeners::public_only(listener),
             &shop_path,
             node,
             "practice".into(),
@@ -470,7 +471,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     let buyer_gw = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         let _ = xcr_gateway::live_wallet::serve_live_wallet_gateway(
-            listener,
+            xcr_gateway::GatewayListeners::wallet_only(listener),
             &buyer_wallet,
             node,
             "practice".into(),
