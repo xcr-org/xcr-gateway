@@ -118,25 +118,62 @@ impl LiveWalletGateway {
                 now_unix(),
             );
         }
-        let _ = self.sweep_gateway_stealth_outputs(false);
-        let Some(expected) = self.invoices.expected(inv) else {
-            return r#"{"paid":false}"#.to_owned();
-        };
-        let Some(ref seed) = self.unlocked_seed else {
-            return r#"{"paid":false}"#.to_owned();
-        };
-        let log = EncryptedActivityLog::load(&self.sidecar_path("history"), seed.as_bytes());
-        checkout_answer(inv, Some(expected), paid_towards_reference(&log, inv))
+        // Look for new payments once this answer is out (`super::serve…` loop).
+        self.sweep_wanted = true;
+        let mut status = checkout_answer(
+            inv,
+            self.invoices.expected(inv),
+            self.index.paid_towards(inv),
+        );
+        // Say whether the customer's receipt arrived. Travel-rule details stay in the shop's
+        // receipt book: a public poll does not hint at them.
+        if let Some(r) = self.index.receipt_for(inv) {
+            status.pop();
+            status.push_str(&format!(
+                r#","receipt":true,"receipt_id":"{}","refundable":{}}}"#,
+                r.id_hex, r.refundable
+            ));
+        }
+        status
     }
 
-    /// Everything paid towards `reference` so far, in bits ([`paid_towards_reference`]).
-    fn paid_towards(&self, reference: &str) -> u64 {
-        self.unlocked_seed.as_ref().map_or(0, |s| {
-            paid_towards_reference(
-                &EncryptedActivityLog::load(&self.sidecar_path("history"), s.as_bytes()),
-                reference,
-            )
-        })
+    /// Passes the receipt worker the wallet's key (or tells it the wallet is locked) and takes
+    /// the receipts it accepted into the checkout index (`super::receipt_desk`).
+    pub(super) fn sync_receipts(&mut self, desk: &mut super::receipt_desk::ReceiptDesk) {
+        desk.set_seed(self.unlocked_seed.as_ref().map(|s| s.as_bytes()));
+        for row in desk.take_accepted() {
+            self.index.record_receipt(&row);
+        }
+    }
+
+    /// Reads the receipt book into the checkout index again, after the shop refunded one.
+    pub(super) fn reload_receipt_index(&mut self) {
+        if let Some(seed) = self.unlocked_seed.as_ref() {
+            self.index.reload_receipts(
+                &crate::merchant::receipts_path(&self.wallet_path),
+                seed.as_bytes(),
+            );
+        }
+    }
+
+    /// Writes money paid in to the wallet's history and to the checkout index.
+    pub(super) fn record_income(
+        &mut self,
+        seed: &[u8; 32],
+        kind: &str,
+        amount: Amount,
+        from: String,
+        memo: &str,
+    ) {
+        EncryptedActivityLog::append_and_persist(
+            &self.sidecar_path("history"),
+            seed,
+            kind,
+            amount,
+            from,
+            memo,
+        );
+        self.index.record_payment(kind, memo, amount.bits());
     }
 
     /// Tells the shop's webhook, if it has one, that `amount` arrived from `from` with `memo`.
@@ -159,7 +196,7 @@ impl LiveWalletGateway {
         };
         let received_bits = invoice
             .as_deref()
-            .map_or(amount.bits(), |inv| self.paid_towards(inv));
+            .map_or(amount.bits(), |inv| self.index.paid_towards(inv));
         let event = PaymentEvent {
             invoice,
             expected_bits,
@@ -201,13 +238,12 @@ impl LiveWalletGateway {
                 } else {
                     format!("{} (fee covered)", req.invoice)
                 };
-                EncryptedActivityLog::append_and_persist(
-                    &self.sidecar_path("history"),
+                self.record_income(
                     &seed,
                     "received",
                     req.amount,
                     req.payer().short_hex(),
-                    memo.as_str(),
+                    &memo,
                 );
                 self.notify_webhook(req.amount, req.payer().short_hex(), memo, true);
                 format!(
@@ -227,7 +263,9 @@ pub(super) const CLAIM_FEE_KIND: &str = "claim fee";
 
 /// What payers have paid towards `reference`, in bits: every amount this wallet received for it
 /// plus the claim fee the network took out of each on the way in. This is the figure to compare
-/// with a price, exactly; a payment short by one bit is short.
+/// with a price, exactly; a payment short by one bit is short. The checkout gets the same figure
+/// from memory (`super::checkout_index`); this is what that is checked against.
+#[cfg(test)]
 pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u64 {
     log.entries()
         .iter()
@@ -243,6 +281,7 @@ pub(super) fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str
 /// a payment for `ORDER-10`. Wallets write the reference alone, as `<reference>: <memo>` when the
 /// payment request also had a memo (`xcr_sdk::resolve_stealth_target`), and this gateway records
 /// covered-fee payments as `<reference> (fee covered)`.
+#[cfg(test)]
 pub(super) fn memo_names_reference(memo: &str, reference: &str) -> bool {
     !reference.is_empty()
         && memo.strip_prefix(reference).is_some_and(|rest| {

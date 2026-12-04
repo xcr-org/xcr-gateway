@@ -5,8 +5,6 @@
 
 use std::sync::Arc;
 
-use xcr_sdk::EncryptedActivityLog;
-
 use super::LiveWalletGateway;
 use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, VoucherError, now_unix};
 use crate::json_escape;
@@ -59,22 +57,14 @@ impl LiveWalletGateway {
         let Some(hub) = self.stream_hub() else {
             return;
         };
-        let history = self.sidecar_path("history");
         let mut income = Vec::new();
         hub.drain_income(|paid| {
             let from = format!("channel {}", &paid.channel_id.to_hex()[..12]);
             let memo = format!("stream {}", paid.resource);
-            EncryptedActivityLog::append_and_persist(
-                &history,
-                &seed,
-                "received",
-                paid.amount,
-                from.as_str(),
-                memo.as_str(),
-            );
             income.push((paid.amount, from, memo));
         });
         for (amount, from, memo) in income {
+            self.record_income(&seed, "received", amount, from.clone(), &memo);
             self.notify_webhook(amount, from, memo, false);
         }
     }

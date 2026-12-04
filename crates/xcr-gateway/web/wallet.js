@@ -210,7 +210,8 @@
       for (let i = 0; i < 10; i++) {
         const st = await fetch(`/api/checkout-status?inv=${encodeURIComponent(inv)}`).then(x => x.json());
         if (st.receipt) {
-          const extra = (st.refundable ? ' · refundable privately' : '') + (st.travel_rule ? ' · travel-rule details' : '');
+          // Travel-rule details are in the receipt book (/api/receipts), not in the public poll.
+          const extra = st.refundable ? ' · refundable privately' : '';
           document.getElementById('regStatus').insertAdjacentHTML('beforeend', `<div class="mono" style="color:var(--green)">Receipt received${extra}</div>`);
           return;
         }

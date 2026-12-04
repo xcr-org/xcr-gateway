@@ -142,6 +142,8 @@ def verify(secret, raw_body, header, tolerance=300):
 
 In Rust, `xcr_gateway::webhook::verify_webhook_signature(secret, body, header, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)`.
 
+**Checkout status and receipts.** `/api/checkout-status` answers from memory: the gateway reads the wallet's history and receipt book once, when the wallet is unlocked, and keeps the figures up to date as payments and receipts arrive, so a poll reads no file and answers the same whether the wallet is locked or not. It says `"receipt":true`, `"receipt_id"` and `"refundable"` once the customer's receipt is in; travel-rule details are only in the shop's receipt book (`/api/receipts`, wallet listener). `POST /api/receipt` answers `{"accepted":true,"queued":true}` to every well-formed `xcrreceipt1_…` code, locked or not: the gateway opens queued receipts in the background while the wallet is unlocked (retrying ones whose payment is not final yet), and keeps them until the next unlock while it is locked. A receipt that turns out not to be for a payment to the shop is dropped without a word to the sender.
+
 ### Security notes
 
 - **Reverse proxies:** point the proxy at the `--http` address and at nothing else. A proxy makes every request arrive from `127.0.0.1`, and most set `Host` to the address they forward to, so behind a proxy a customer's request cannot be told from the owner's by its source or headers. For that reason the wallet has a socket of its own, and the public listener has no route to it.

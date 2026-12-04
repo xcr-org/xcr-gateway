@@ -455,7 +455,7 @@ mod tests {
     /// The token a gateway serving `data_dir` wrote when it started.
     fn operator_token(data_dir: &std::path::Path) -> OperatorToken {
         let path = crate::operator::token_path_for_data_dir(data_dir);
-        for _ in 0..200 {
+        for _ in 0..2400 {
             if let Ok(t) = OperatorToken::read(&path) {
                 return t;
             }

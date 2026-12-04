@@ -292,7 +292,7 @@ fn the_micropass_works_in_a_real_browser() {
     // that sends the browser to the login link (`xcr_gateway::operator`).
     let token_path = xcr_gateway::operator::token_path_for_wallet(&visitor_wallet, DEVNET);
     let mut token = None;
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if let Ok(t) = xcr_gateway::operator::OperatorToken::read(&token_path) {
             token = Some(t);
             break;

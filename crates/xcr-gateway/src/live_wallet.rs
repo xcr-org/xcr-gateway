@@ -20,8 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::StealthMetaAddress;
 use xcr_sdk::{
-    EncryptedActivityLog, PaymentRequestUri, QrCode, UnlockedSeed, format_pay_button_json,
-    format_well_known_pay_json,
+    PaymentRequestUri, QrCode, UnlockedSeed, format_pay_button_json, format_well_known_pay_json,
 };
 use xcr_types::{Address, Amount, Hash32, VaultState};
 use xcr_zk::{AssociationTree, BlindedCommitment};
@@ -35,10 +34,12 @@ use crate::webhook::EMBED_CHECKOUT_JS;
 use crate::{check_csrf_request_allowed, http_guard, json_escape, percent_decode, query_param};
 
 mod checkout;
+mod checkout_index;
 mod instruments;
 mod invoices;
 mod micropass;
 mod pay;
+mod receipt_desk;
 mod recovery;
 mod request;
 mod session;
@@ -72,11 +73,17 @@ struct LiveWalletGateway {
     rendered_wallet_html: String,
     scanned_non_mine: HashSet<Address>,
     last_stealth_sweep: Option<Instant>,
+    /// The last sweep found no node to ask (`stealth::STEALTH_SWEEP_RETRY`).
+    last_sweep_failed: bool,
     webhook_url: Option<String>,
     webhook_secret: String,
     unlock_limiter: UnlockRateLimiter,
     /// The shop's open invoices and their prices (`invoices`).
     invoices: invoices::Invoices,
+    /// What the public checkout answers from, without reading a file (`checkout_index`).
+    index: checkout_index::CheckoutIndex,
+    /// A checkout poll asked for new payments to be looked for, after its answer is sent.
+    sweep_wanted: bool,
     http402_gate: crate::agent_pay::Http402Gate,
     agent_pocket: crate::agent_pay::ScopedAgentPocket,
     /// The streams this gateway sells (`--stream`), and their sessions once the wallet is open.
@@ -248,6 +255,10 @@ pub fn serve_live_wallet_gateway_with_options(
         operator_token,
         &crate::operator::token_path_for_wallet(wallet_path, network),
     )?;
+    // Customers' receipts, queued and opened off this thread (`receipt_desk`).
+    let mut receipt_desk =
+        receipt_desk::ReceiptDesk::start(crate::merchant::receipts_path(wallet_path), node_addr);
+    gw.sync_receipts(&mut receipt_desk);
     loop {
         let Incoming {
             request: req_text,
@@ -256,6 +267,7 @@ pub fn serve_live_wallet_gateway_with_options(
             mut conn,
         } = intake.next();
         gw.record_stream_income();
+        gw.sync_receipts(&mut receipt_desk);
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
@@ -407,21 +419,12 @@ pub fn serve_live_wallet_gateway_with_options(
                     .map(percent_decode)
                     .unwrap_or_default();
                 // The price is the shop's (`invoices`); a `min_xcr` from the page is ignored.
-                let mut status = gw.checkout_status_json(&inv, query);
-                // Receipts (crate::merchant): say whether the customer's receipt arrived.
-                let extra = crate::merchant::receipt_status_fields(
-                    gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
-                    &gw.wallet_path,
-                    &inv,
-                );
-                if !extra.is_empty() && status.ends_with('}') {
-                    status.pop();
-                    status.push_str(&extra);
-                    status.push('}');
-                }
+                // Answered from memory (`checkout_index`), the same locked or unlocked.
+                let status = gw.checkout_status_json(&inv, query);
                 ("200 OK", "application/json", Cow::Owned(status))
             }
-            // Receipts, refunds and proof of reserves (crate::merchant).
+            // Receipts, refunds and proof of reserves (crate::merchant). A posted receipt is
+            // queued (`receipt_desk`), with one answer whether the wallet is locked or not.
             ("POST", "/api/receipt") => {
                 let body = req_text
                     .split_once("\r\n\r\n")
@@ -430,12 +433,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 (
                     "200 OK",
                     "application/json",
-                    Cow::Owned(crate::merchant::handle_receipt_post(
-                        gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
-                        &gw.wallet_path,
-                        gw.node_addr,
-                        body,
-                    )),
+                    Cow::Borrowed(receipt_desk.submit(body)),
                 )
             }
             ("GET", "/api/receipts") => {
@@ -465,17 +463,18 @@ pub fn serve_live_wallet_gateway_with_options(
                 let amt = query_param(query, "amount")
                     .map(percent_decode)
                     .unwrap_or_default();
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(crate::merchant::handle_refund(
+                let answer = {
+                    let _book = receipt_desk.book_lock();
+                    crate::merchant::handle_refund(
                         gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
                         &gw.wallet_path,
                         gw.node_addr,
                         &id,
                         &amt,
-                    )),
-                )
+                    )
+                };
+                gw.reload_receipt_index();
+                ("200 OK", "application/json", Cow::Owned(answer))
             }
             ("GET", "/api/receipt-key") => {
                 let key = gw.receive_code();
@@ -1026,19 +1025,7 @@ pub fn serve_live_wallet_gateway_with_options(
                 match crate::agent_pay::Http402Credential::parse_header(auth) {
                     Some(cred) => {
                         let _ = gw.sweep_gateway_stealth_outputs(false);
-                        let gross_settled = gw
-                            .unlocked_seed
-                            .as_ref()
-                            .map(|s| {
-                                checkout::paid_towards_reference(
-                                    &EncryptedActivityLog::load(
-                                        &gw.sidecar_path("history"),
-                                        s.as_bytes(),
-                                    ),
-                                    &cred.challenge_id,
-                                )
-                            })
-                            .unwrap_or(0);
+                        let gross_settled = gw.index.paid_towards(&cred.challenge_id);
                         match gw.http402_gate.verify_and_redeem(
                             &cred,
                             &resource,
@@ -1191,6 +1178,12 @@ pub fn serve_live_wallet_gateway_with_options(
         };
 
         conn.respond(status, content_type, &extra_hdrs, body.as_bytes());
+
+        // New payments are looked for after a checkout poll is answered, never before it.
+        if std::mem::take(&mut gw.sweep_wanted) {
+            let _ = gw.sweep_gateway_stealth_outputs(false);
+        }
+        gw.sync_receipts(&mut receipt_desk);
 
         if should_shutdown {
             return Ok(());

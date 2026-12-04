@@ -65,10 +65,13 @@ impl LiveWalletGateway {
                     rendered_wallet_html,
                     scanned_non_mine: HashSet::new(),
                     last_stealth_sweep: None,
+                    last_sweep_failed: false,
                     webhook_url: None,
                     webhook_secret: String::new(),
                     unlock_limiter: UnlockRateLimiter::default(),
                     invoices: super::invoices::Invoices::default(),
+                    index: super::checkout_index::CheckoutIndex::default(),
+                    sweep_wanted: false,
                     http402_gate: crate::agent_pay::Http402Gate::new(
                         StealthKeypair::from_seed(&[1u8; 32])
                             .meta_address()
@@ -184,6 +187,12 @@ impl LiveWalletGateway {
 
         let http402_gate =
             crate::agent_pay::Http402Gate::new(stealth_meta.to_uri(), network.chain_id());
+        // The one time the checkout reads the history and the receipt book (`checkout_index`).
+        let index = super::checkout_index::CheckoutIndex::build(
+            &xcr_cli::sidecar_path_for_network(&wallet_path, network, "history"),
+            &crate::merchant::receipts_path(&wallet_path),
+            sb,
+        );
         let derived_agent_seed = domain_hash("XCR.GW.SCOPED_AGENT_SEED.V1", &[sb]).0;
         let agent_pocket = crate::agent_pay::ScopedAgentPocket::new(
             Some(ZeroizingSeed::new(derived_agent_seed)),
@@ -209,10 +218,13 @@ impl LiveWalletGateway {
             rendered_wallet_html,
             scanned_non_mine: HashSet::new(),
             last_stealth_sweep: None,
+            last_sweep_failed: false,
             webhook_url: None,
             webhook_secret: String::new(),
             unlock_limiter: UnlockRateLimiter::default(),
             invoices: super::invoices::Invoices::default(),
+            index,
+            sweep_wanted: false,
             http402_gate,
             agent_pocket,
             stream_resources: Vec::new(),

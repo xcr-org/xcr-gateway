@@ -4,7 +4,9 @@
 //! point of sale and checkout. The wallet logic is `xcr_cli::merchant`, shared with the apps.
 //!
 //! - `POST /api/receipt` (body `xcrreceipt1_…`): a customer's wallet hands over its receipt.
-//!   Needs no token: wallets post it straight after paying, like `/api/cover-fee`.
+//!   Needs no token: wallets post it straight after paying, like `/api/cover-fee`. It is queued
+//!   and opened off the request thread (`crate::live_wallet`'s receipt desk), with the same
+//!   answer whether the wallet is locked or not.
 //! - `GET /api/receipts` (POS token): the receipt book, with travel-rule details as IVMS101 JSON.
 //! - `POST /api/refund?id=…&amount=…` (POS token): refund privately to the receipt's return address.
 //! - `GET /api/receipt-key`: the private address receipts are sealed to.
@@ -17,9 +19,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use xcr_cli::merchant::{
-    ReceiptBook, accept_receipt, build_reserves, parse_receipt_id, refund_receipt,
-};
+use xcr_cli::merchant::{ReceiptBook, build_reserves, parse_receipt_id, refund_receipt};
 use xcr_sdk::parse_decimal_xcr;
 use xcr_sdk::payment_receipts::with_receipt;
 
@@ -45,29 +45,6 @@ pub fn receipts_path(wallet: &Path) -> PathBuf {
 /// write it too, for lists too long to upload through the browser.
 pub fn reserves_path(wallet: &Path) -> PathBuf {
     wallet.with_extension("reserves")
-}
-
-/// `POST /api/receipt`.
-pub fn handle_receipt_post(
-    seed: Option<&[u8; 32]>,
-    wallet: &Path,
-    node: SocketAddr,
-    code: &str,
-) -> String {
-    let Some(seed) = seed else {
-        return fail("The shop's wallet is locked. Ask the shop to unlock it.");
-    };
-    match accept_receipt(seed, code, &receipts_path(wallet), now(), node) {
-        Ok(row) => format!(
-            r#"{{"accepted":true,"id":"{}","invoice":"{}","amount":"{}","travel_rule":{},"refundable":{}}}"#,
-            row.id.to_hex(),
-            json_escape(&row.invoice),
-            row.amount.format_symbolic(),
-            !row.travel_rule.is_empty(),
-            row.can_refund
-        ),
-        Err(e) => fail(&e),
-    }
 }
 
 /// `GET /api/receipts`.
@@ -122,25 +99,6 @@ pub fn handle_refund(
     match refund_receipt(seed, &receipts_path(wallet), &id, amount, now(), node) {
         Ok(msg) => format!(r#"{{"accepted":true,"message":"{}"}}"#, json_escape(&msg)),
         Err(e) => fail(&e),
-    }
-}
-
-/// Checkout-status fields for an invoice that has a receipt: `,"receipt":true,…`.
-pub fn receipt_status_fields(seed: Option<&[u8; 32]>, wallet: &Path, invoice: &str) -> String {
-    let Some(seed) = seed else {
-        return String::new();
-    };
-    match ReceiptBook::load(&receipts_path(wallet), seed).find_invoice(invoice) {
-        Some(rec) => {
-            let row = rec.row();
-            format!(
-                r#","receipt":true,"receipt_id":"{}","refundable":{},"travel_rule":{}"#,
-                row.id.to_hex(),
-                row.can_refund,
-                !row.travel_rule.is_empty()
-            )
-        }
-        None => String::new(),
     }
 }
 

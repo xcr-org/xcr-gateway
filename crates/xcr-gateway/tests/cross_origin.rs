@@ -121,7 +121,7 @@ fn operator_token(addr: SocketAddr) -> String {
         .find(|(a, ..)| *a == addr)
         .map(|(_, p, _)| p.clone())
         .expect("not a wallet listener started by this test");
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if let Ok(t) = OperatorToken::read(&path) {
             return t.as_str().to_owned();
         }

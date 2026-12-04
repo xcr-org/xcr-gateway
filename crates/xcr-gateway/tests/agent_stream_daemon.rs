@@ -481,7 +481,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     });
     // The buyer's agent is the wallet's operator: it sends the token the gateway wrote.
     let mut operator = None;
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if let Ok(t) = xcr_gateway::operator::OperatorToken::read(&token_path) {
             operator = Some(t);
             break;

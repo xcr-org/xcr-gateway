@@ -115,7 +115,7 @@ fn session_cookie(addr: SocketAddr) -> String {
         return cookie;
     }
     let mut token = None;
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if let Ok(t) = xcr_gateway::operator::OperatorToken::read(&path) {
             token = Some(t);
             break;

@@ -6,24 +6,27 @@ use std::time::{Duration, Instant};
 
 use xcr_crypto::{StealthOutput, decrypt_stealth_memo};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
-use xcr_sdk::EncryptedActivityLog;
 use xcr_types::Amount;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
 
 pub(super) const STEALTH_SWEEP_DEBOUNCE: Duration = Duration::from_millis(1_000);
+/// After the node failed to answer a sweep, how long checkout polls wait before asking again:
+/// a poll must never keep the gateway waiting on an unreachable node.
+pub(super) const STEALTH_SWEEP_RETRY: Duration = Duration::from_secs(15);
 
 impl LiveWalletGateway {
     pub(super) fn sweep_gateway_stealth_outputs(&mut self, force: bool) -> String {
         let Some(ref seed_guard) = self.unlocked_seed else {
             return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#.to_owned();
         };
-        if !force
-            && self
-                .last_stealth_sweep
-                .is_some_and(|t| t.elapsed() < STEALTH_SWEEP_DEBOUNCE)
-        {
+        let wait = if self.last_sweep_failed {
+            STEALTH_SWEEP_RETRY
+        } else {
+            STEALTH_SWEEP_DEBOUNCE
+        };
+        if !force && self.last_stealth_sweep.is_some_and(|t| t.elapsed() < wait) {
             return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#.to_owned();
         }
         self.last_stealth_sweep = Some(Instant::now());
@@ -47,11 +50,14 @@ impl LiveWalletGateway {
                     .map(|(a, amt, eph, vt, ct)| (a, amt, eph, vt, Vec::new(), ct))
                     .collect(),
                 _ => {
+                    self.last_sweep_failed = true;
+                    self.last_stealth_sweep = Some(Instant::now());
                     return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#
                         .to_owned();
                 }
             },
         };
+        self.last_sweep_failed = false;
 
         if self.scanned_non_mine.len() > 100_000 {
             self.scanned_non_mine.clear();
@@ -104,8 +110,7 @@ impl LiveWalletGateway {
                 ) {
                     claimed_count += 1;
                     claimed_sum = claimed_sum.saturating_add(claimed_amount);
-                    EncryptedActivityLog::append_and_persist(
-                        &self.sidecar_path("history"),
+                    self.record_income(
                         &master_seed,
                         "received",
                         claimed_amount,
@@ -117,8 +122,7 @@ impl LiveWalletGateway {
                     // instead of allowing for a fee it has to guess.
                     let claim_fee = paid.checked_sub(claimed_amount).unwrap_or(Amount::ZERO);
                     if !claim_fee.is_zero() {
-                        EncryptedActivityLog::append_and_persist(
-                            &self.sidecar_path("history"),
+                        self.record_income(
                             &master_seed,
                             super::checkout::CLAIM_FEE_KIND,
                             claim_fee,

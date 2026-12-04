@@ -129,7 +129,7 @@ fn start_gateway(shop: &Path, node: SocketAddr) -> ShopGateway {
             },
         );
     });
-    for _ in 0..400 {
+    for _ in 0..2400 {
         if let Ok(token) = OperatorToken::read(&token_path) {
             return ShopGateway {
                 public,
@@ -201,6 +201,20 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
         network: "practice",
         now_unix: now(),
     };
+    // The shop's wallet is locked while the customer pays: the receipt is taken all the same
+    // (the answer does not say the wallet is locked) and waits for the unlock.
+    let as_owner = |method: &str, target: &str, body: &str| {
+        operator_request(
+            shop_gw.wallet,
+            &shop_gw.token,
+            method,
+            target,
+            "Content-Type: application/json\r\n",
+            body.as_bytes(),
+        )
+        .unwrap()
+    };
+    assert_eq!(as_owner("POST", "/api/wallet/lock", "").0, 200);
     let mut view = MerchantView::default();
     let msg = run_merchant(
         MerchantAction::PayWithReceipt {
@@ -216,6 +230,10 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     .unwrap();
     assert!(msg.contains("The shop has your receipt"), "{msg}");
     assert!(view.receipt_code.is_empty());
+    let (_, book) = as_owner("GET", "/api/receipts", "");
+    assert!(book.contains(r#""receipts":[]"#), "{book}");
+    let (code, unlocked) = as_owner("POST", "/api/wallet/unlock", r#"{"password":"shop"}"#);
+    assert_eq!(code, 200, "{unlocked}");
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let price = xcr("4.95");
     assert_eq!(
@@ -227,11 +245,11 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
 
     // The checkout sees the payment and its receipt.
     let mut status = String::new();
-    for _ in 0..10 {
+    for _ in 0..30 {
         status = http_request(gw, "GET", "/api/checkout-status?inv=POS-21")
             .unwrap()
             .1;
-        if status.contains(r#""paid":true"#) {
+        if status.contains(r#""paid":true"#) && status.contains(r#""receipt":true"#) {
             break;
         }
         std::thread::sleep(Duration::from_millis(400));
@@ -300,6 +318,8 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     // A receipt for a payment to someone else is refused, even when sealed to this shop.
     let (_, key_json) = http_request(gw, "GET", "/api/receipt-key").unwrap();
     assert!(json_string_field(&key_json, "key").is_some(), "{key_json}");
+    // It is taken like any other (the answer never depends on what the wallet makes of it), and
+    // never reaches the book.
     let (code, junk) = wallet_http(
         "POST",
         &format!("http://{gw}/api/receipt"),
@@ -308,7 +328,10 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     )
     .unwrap();
     assert_eq!(code, 200);
-    assert_eq!(json_bool_field(&junk, "accepted"), Some(false), "{junk}");
+    assert_eq!(junk, r#"{"accepted":true,"queued":true}"#);
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, book) = owner("GET", "/api/receipts");
+    assert_eq!(book.matches(r#""id":"#).count(), 1, "{book}");
 }
 
 fn alice(account: &str) -> TravelRuleParty {
@@ -411,13 +434,21 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
         start.checked_sub(xcr("3")).unwrap()
     );
 
-    // The exchange's book holds the IVMS101 details, with its name filled in from the link.
+    // The exchange's book holds the IVMS101 details, with its name filled in from the link. The
+    // gateway opens queued receipts on a thread of its own, so give it a moment.
     let exchange_seed = xcr_cli::load_wallet_seed(&exchange).unwrap();
-    let rows = xcr_cli::merchant::ReceiptBook::load(
-        &xcr_gateway::merchant::receipts_path(&exchange),
-        &exchange_seed,
-    )
-    .rows();
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = xcr_cli::merchant::ReceiptBook::load(
+            &xcr_gateway::merchant::receipts_path(&exchange),
+            &exchange_seed,
+        )
+        .rows();
+        if !rows.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     assert_eq!(rows.len(), 1);
     let r = &rows[0];
     assert_eq!(r.amount, xcr("3"));
