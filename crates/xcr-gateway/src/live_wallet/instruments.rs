@@ -65,9 +65,10 @@ pub(super) const SWAP_OFFER_WINDOW_SECS: u64 = 2 * 3_600;
 pub(super) const SWAP_CLAIM_MARGIN_SECS: u64 = 3_600;
 /// How long the other side locks for on Bitcoin, Lightning or Litecoin.
 pub(super) const SWAP_TAKER_LOCK_SECS: u64 = 3_600;
-/// How long the other side locks for on an EVM chain: long enough for the gateway's owner to
+/// The base of the other side's lock on an EVM chain: long enough for the gateway's owner to
 /// wait until that lock is finalized before claiming it (which reveals the secret), and still
-/// claim in good time.
+/// claim in good time. A rollup adds its late-inclusion window to this (see
+/// [`CounterChain::taker_lock_secs`]).
 pub(super) const SWAP_TAKER_LOCK_EVM_SECS: u64 = 2 * 3_600;
 /// Arbitrum One: a transaction can be forced in through Ethereum up to 24 hours after it was
 /// sent, carrying the time it was sent (the force-inclusion delay, 7,200 Ethereum blocks).
@@ -128,10 +129,18 @@ impl CounterChain {
         }
     }
 
+    /// How long the other side's lock runs, from the moment they take the offer.
+    ///
+    /// On a rollup the lock must outlast the window in which the gateway's owner can be made to
+    /// wait. A sequencer that is up but holds the owner's claim back can still include the
+    /// depositor's `refund` and carry the chain's clock past the lock's expiry. The owner can
+    /// force the claim in through Ethereum only once the window has passed, and the forced
+    /// transaction then carries that later time and reverts as expired. So the lock lasts the
+    /// window plus the base time, and the owner's forced claim still lands before it ends.
     pub(super) fn taker_lock_secs(self) -> u64 {
         match self {
             Self::Utxo => SWAP_TAKER_LOCK_SECS,
-            _ => SWAP_TAKER_LOCK_EVM_SECS,
+            _ => SWAP_TAKER_LOCK_EVM_SECS + self.late_inclusion_secs(),
         }
     }
 
@@ -578,8 +587,10 @@ mod tests {
                 );
                 assert!(s.taker_lock_secs < s.own_lock_expiry_unix - now);
                 // The other side's lock is long enough for the EVM contract to accept it
-                // (`MIN_SWAP_DURATION` in swaps/CreditAtomicSwap.sol is 15 minutes).
-                assert!(s.taker_lock_secs >= 15 * 60);
+                // (`MIN_SWAP_DURATION` in swaps/CreditAtomicSwap.sol is 1 hour), and on a
+                // rollup it outlasts the window in which a claim can be held back.
+                assert!(s.taker_lock_secs >= 3_600);
+                assert!(s.taker_lock_secs >= counter.late_inclusion_secs());
             }
         }
         // Bitcoin and Lightning keep the deadlines they had: 4 hours and 1 hour.
@@ -612,9 +623,45 @@ mod tests {
         assert_eq!(gap("WBTC-POLYGON"), 25 * 3_600);
         assert_eq!(gap(""), 25 * 3_600);
         assert_eq!(gap("BTC-ARB"), 25 * 3_600);
-        // An Arbitrum swap: the XCR stays locked 2 h (offer) + 2 h (their lock) + 25 h.
+        // An Arbitrum swap: the XCR stays locked 2 h (offer) + 26 h (their lock) + 25 h.
         let arb = SwapSchedule::starting_at(0, CounterChain::Arbitrum);
-        assert_eq!(arb.own_lock_expiry_unix, 29 * 3_600);
+        assert_eq!(arb.own_lock_expiry_unix, 53 * 3_600);
+    }
+
+    /// A live sequencer that censors the owner's claim can still include the depositor's
+    /// refund. The owner can force the claim in only after the force-inclusion window, so the
+    /// other side's lock must outlast that window by a margin. Otherwise the forced claim
+    /// reverts as expired, the depositor keeps the asset, and the other side can still claim
+    /// the XCR once the secret is out.
+    #[test]
+    fn a_rollup_lock_outlasts_the_window_in_which_a_claim_can_be_held_back() {
+        let lock = |asset: &str| CounterChain::of_asset(asset).taker_lock_secs();
+        assert_eq!(lock("BTC-LN"), 3_600);
+        assert_eq!(lock("ETH"), 2 * 3_600);
+        assert_eq!(lock("USDT-ERC20"), 2 * 3_600);
+        assert_eq!(lock("USDC-BASE"), 14 * 3_600);
+        assert_eq!(lock("ETH-OP"), 14 * 3_600);
+        assert_eq!(lock("USDC-ARB"), 26 * 3_600);
+        assert_eq!(lock("WBTC-POLYGON"), 26 * 3_600);
+        assert_eq!(lock(""), 26 * 3_600);
+        for counter in [
+            CounterChain::OpStack,
+            CounterChain::Arbitrum,
+            CounterChain::Unknown,
+        ] {
+            assert_eq!(
+                counter.taker_lock_secs() - counter.late_inclusion_secs(),
+                SWAP_TAKER_LOCK_EVM_SECS,
+                "the window plus the base time"
+            );
+        }
+        // The XCR lock: 2 h (offer) + their lock + the claim margin plus the window.
+        let at = |counter| SwapSchedule::starting_at(0, counter).own_lock_expiry_unix;
+        assert_eq!(at(CounterChain::Utxo), 4 * 3_600);
+        assert_eq!(at(CounterChain::Ethereum), 5 * 3_600);
+        assert_eq!(at(CounterChain::OpStack), 29 * 3_600);
+        assert_eq!(at(CounterChain::Arbitrum), 53 * 3_600);
+        assert_eq!(at(CounterChain::Unknown), 53 * 3_600);
     }
 
     /// The contract's own notes must tell the same story as the code above.
@@ -640,7 +687,9 @@ mod tests {
     fn the_swap_contract_documents_the_same_order_of_deadlines() {
         let sol = include_str!("../../../../swaps/CreditAtomicSwap.sol");
         assert!(sol.contains("refunded second"), "the rule is stated");
-        assert!(sol.contains("MIN_SWAP_DURATION = 15 minutes"));
+        assert!(sol.contains("MIN_SWAP_DURATION = 1 hours"));
+        assert!(sol.contains("26 hours on Arbitrum One"));
+        assert!(sol.contains("(`counter_lock_secs`)"));
         // The windows quoted there are the ones used above.
         assert!(sol.contains("up to 24 hours on Arbitrum One"));
         assert!(sol.contains("up to 12 hours of its history late"));

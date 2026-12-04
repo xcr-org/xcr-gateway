@@ -106,7 +106,7 @@ const errorId = (name) => selector(`${name}()`);
 // --- A tiny chain ----------------------------------------------------------------------------
 const common = new Common({ chain: Mainnet, hardfork: Hardfork.Cancun });
 const START = 1_800_000_000n;
-const MIN = 15n * 60n;
+const MIN = 3600n;
 const MAX = 30n * 24n * 3600n;
 
 async function chain() {
@@ -156,10 +156,11 @@ async function view(c, to, sig, types = [], values = []) {
   return r.ret;
 }
 
-// Status codes stored in `escrows(id)` (7th field).
+// `escrows(id)` returns (depositor, recipient, token, expiry, status, amount, hashlock).
 const OPEN = 1n, CLAIMED = 2n, REFUNDED = 3n;
-const escrowStatus = async (c, swap, id) => u256(await view(c, swap, 'escrows(bytes32)', ['bytes32'], [id]), 6);
-const escrowAmount = async (c, swap, id) => u256(await view(c, swap, 'escrows(bytes32)', ['bytes32'], [id]), 3);
+const escrowField = async (c, swap, id, i) => u256(await view(c, swap, 'escrows(bytes32)', ['bytes32'], [id]), i);
+const escrowStatus = (c, swap, id) => escrowField(c, swap, id, 4);
+const escrowAmount = (c, swap, id) => escrowField(c, swap, id, 5);
 
 const LOCK_ETH = 'lockEth(address,bytes32,uint64,bytes32,string)';
 const LOCK_ERC20 = 'lockErc20(address,uint256,address,bytes32,uint64,bytes32,string)';
@@ -260,7 +261,7 @@ test('claims stop and refunds start at exactly the expiry', async () => {
   assert.equal((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [id, p]))).revertId, errorId('EscrowNotOpen'));
 });
 
-test('a lock must run between 15 minutes and 30 days and name a recipient and a hashlock', async () => {
+test('a lock must run between 1 hour and 30 days and name a recipient and a hashlock', async () => {
   const { c, swap, alice, bob } = await setup();
   const p = secret(0x22);
   const bad = errorId('InvalidParameters');
@@ -322,6 +323,33 @@ test('a token that returns false, keeps a fee, or has no code cannot be locked',
   assert.equal(await tokenBalance(c, feeTok, alice), 5000n, 'nothing moved');
 
   assert.equal((await lockToken(c, swap, c.eoa(0x70c), alice, bob, secret(1), START + 3600n, 1n)).revertId, errorId('InvalidParameters'));
+});
+
+test('a token that delivers more than asked cannot be locked either, so the escrow id names what is held', async () => {
+  const { c, swap, alice, bob } = await setup();
+  const bonusTok = await token(c, 5);
+  await fundAndApprove(c, bonusTok, alice, swap, 5000n);
+  assert.equal((await lockToken(c, swap, bonusTok, alice, bob, secret(1), START + 3600n, 1000n)).revertId, errorId('InvalidParameters'));
+  assert.equal(await tokenBalance(c, bonusTok, alice), 5000n, 'nothing moved');
+  // A plain token locks for exactly the amount, and the stored amount is the one asked for.
+  const plain = await token(c, 0);
+  await fundAndApprove(c, plain, alice, swap, 5000n);
+  const r = await lockToken(c, swap, plain, alice, bob, secret(2), START + 3600n, 1234n);
+  assert.ok(r.ok);
+  assert.equal(await escrowAmount(c, swap, b32(r.ret)), 1234n);
+});
+
+test('an escrow fits five storage slots and the source pins its compiler', () => {
+  const src = readFileSync(here('../CreditAtomicSwap.sol'), 'utf8');
+  assert.match(src, /^pragma solidity 0\.8\.\d+;$/m, 'an exact compiler version, no caret');
+  assert.ok(src.includes(`pragma solidity ${solc.version().split('+')[0]};`), 'the version the tests compile with');
+  const layout = JSON.parse(solc.compile(JSON.stringify({
+    language: 'Solidity',
+    sources: { 'CreditAtomicSwap.sol': { content: src } },
+    settings: { evmVersion: EVM_VERSION, outputSelection: { '*': { '*': ['storageLayout'] } } },
+  }))).contracts['CreditAtomicSwap.sol'].CreditAtomicSwap.storageLayout;
+  const escrow = Object.values(layout.types).find((t) => t.label === 'struct CreditAtomicSwap.Escrow');
+  assert.equal(escrow.numberOfBytes, String(5 * 32));
 });
 
 test('an ERC-777-style token hook cannot re-enter the swap', async () => {

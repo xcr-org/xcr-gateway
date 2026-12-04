@@ -38,7 +38,9 @@
 // a file with two of them, or with one whose value is not a licence name.
 // SPDX-License-Identifier: Apache-2.0
 
-pragma solidity ^0.8.24;
+// The compiler is pinned to the exact version the tests compile it with (swaps/package.json,
+// EVM version `cancun`), so every chain gets the same runtime bytecode from the same source.
+pragma solidity 0.8.38;
 
 /// @title CreditAtomicSwap — Zero-Custody SHA-256 HTLC Counterpart for Credits (XCR)
 /// @notice Enables trustless atomic swaps between ETH / ERC-20 tokens (USDC, USDT, WBTC) on any
@@ -95,6 +97,15 @@ pragma solidity ^0.8.24;
 /// expires. The gateway prints the latest `expiry` it accepts. The gateway's owner claims here
 /// only after this lock is finalized, and early enough that the claim lands before `expiry`.
 ///
+/// On a rollup that lock must also run long enough for the owner to force the claim in through
+/// Ethereum before `expiry`. A sequencer that holds the claim back can still include the
+/// depositor's `refund`, which moves the rollup's clock past `expiry`; a transaction forced in
+/// later then carries the later time and reverts with `EscrowExpired`. The owner can force the
+/// claim in only once the rollup's window has passed, so the lock runs for **that window plus 2
+/// hours**: 26 hours on Arbitrum One (and on any chain whose window you do not know), 14 hours
+/// on Optimism or Base, 2 hours on Ethereum. The gateway prints the length it asks for
+/// (`counter_lock_secs`); an answering lock shorter than that should not be claimed.
+///
 /// This contract cannot see the other chain. It enforces only `MIN_SWAP_DURATION` and
 /// `MAX_SWAP_DURATION`, which are bounds on a single lock, not a safe pair of expiries; each
 /// side checks the other's expiry before locking or claiming.
@@ -103,11 +114,12 @@ pragma solidity ^0.8.24;
 /// swap lapse if the price moves against them. Short offer windows limit it; nothing on-chain
 /// removes it.
 ///
-/// Tokens. `lockErc20` stores the amount the contract actually received and reverts if it is
-/// less than `amount`, so tokens that take a fee on transfer cannot be locked. Tokens that
-/// return nothing from `transfer` (USDT) or return `false` are handled. Do not lock rebasing
-/// tokens (stETH, AMPL; use a wrapped, non-rebasing form such as wstETH): the contract holds
-/// every escrow of a token in one balance, so a rebase would move value between escrows. A
+/// Tokens. `lockErc20` reverts unless exactly `amount` arrives, so tokens that take a fee on
+/// transfer, or add a bonus to it, cannot be locked and the escrow id always names the amount
+/// the escrow holds. Tokens that return nothing from `transfer` (USDT) or return `false` are
+/// handled. Do not lock rebasing tokens (stETH, AMPL; use a wrapped, non-rebasing form such as
+/// wstETH): the contract holds every escrow of a token in one balance, so a rebase would move
+/// value between escrows. A
 /// token whose issuer can block addresses (USDC, USDT) can stop a `claim` or `refund` to a
 /// blocked address. ERC-777 hooks and other callbacks cannot re-enter: every state-changing
 /// function holds one lock, and each escrow is closed before any tokens or ETH leave.
@@ -119,18 +131,19 @@ contract CreditAtomicSwap {
 
     /// @notice Bounds on a single lock. They stop locks too short to claim from and locks that
     ///         tie funds up for months; they are not the gap between the two legs of a swap.
-    uint64 public constant MIN_SWAP_DURATION = 15 minutes;
+    uint64 public constant MIN_SWAP_DURATION = 1 hours;
     uint64 public constant MAX_SWAP_DURATION = 30 days;
     uint256 public constant MAX_TARGET_HANDLE_BYTES = 128;
 
+    /// @dev Five storage slots: `token`, `expiry` and `status` share one (20 + 8 + 1 bytes).
     struct Escrow {
         address depositor;
         address recipient;
         address token; // `address(0)` for native ETH
-        uint256 amount;
-        bytes32 hashlock; // NIST SHA-256(preimage) matching Credit `Hash32`
         uint64 expiry;
         uint8 status;
+        uint256 amount;
+        bytes32 hashlock; // NIST SHA-256(preimage) matching Credit `Hash32`
     }
 
     uint256 private _reentrancyLock = 1;
@@ -215,13 +228,15 @@ contract CreditAtomicSwap {
         uint256 balBefore = _balanceOf(token, address(this));
         _safeTransferFrom(token, msg.sender, address(this), amount);
         uint256 balAfter = _balanceOf(token, address(this));
-        if (balAfter < balBefore || balAfter - balBefore < amount) revert InvalidParameters();
+        // Exactly `amount` must arrive: less is a fee on transfer, more a bonus or a rebase, and
+        // either would make the escrow id (which hashes `amount`) differ from what is held.
+        if (balAfter < balBefore || balAfter - balBefore != amount) revert InvalidParameters();
 
         _open(
             escrowId,
             recipient,
             token,
-            balAfter - balBefore,
+            amount,
             sha256Hashlock,
             expiry,
             xcrTargetHandleOrPocket

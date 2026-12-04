@@ -53,7 +53,8 @@ interface ISwap {
 /// @notice A plain ERC-20 that returns `true`. `mode` makes it misbehave:
 ///         1 = return nothing (USDT), 2 = return `false` and move nothing,
 ///         3 = keep a 1% fee on every transfer, 4 = call `hook` on the sender and receiver
-///         (the ERC-777 `tokensToSend` / `tokensReceived` pattern).
+///         (the ERC-777 `tokensToSend` / `tokensReceived` pattern), 5 = add a 1% bonus to what
+///         the receiver gets on every transfer (a rebase or hook bonus).
 contract TestToken {
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
@@ -96,7 +97,8 @@ contract TestToken {
         if (mode == 4 && hookOf[from] != address(0)) Hook(payable(hookOf[from])).onTokens();
         balanceOf[from] -= value;
         uint256 fee = mode == 3 ? value / 100 : 0;
-        balanceOf[to] += value - fee;
+        uint256 bonus = mode == 5 ? value / 100 : 0;
+        balanceOf[to] += value - fee + bonus;
         if (mode == 4 && hookOf[to] != address(0)) Hook(payable(hookOf[to])).onTokens();
         if (mode == 1) {
             assembly {
