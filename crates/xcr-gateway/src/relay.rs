@@ -40,9 +40,13 @@
 //!   any order: for example one text message each). The body is the text itself, or a form
 //!   with a `Body` field, which is what SMS gateways post. Each complete code is checked (only
 //!   correctly signed payments are passed on) and sent to the node.
-//! - When the node can't be reached the code is queued, on disk, and sent again every 30
-//!   seconds: store and forward.
-//! - `GET /api/relay-status?id=<64 hex>` says whether a payment has settled.
+//! - When the node can't be reached, gives no answer, or holds the payment for its next seal,
+//!   the code is queued, on disk, and sent again every 30 seconds until the network has it or
+//!   refuses it: store and forward. What each reply means is worked out by xcr-core
+//!   ([`RelayOutcome`]) from the kind of reply and where the payment stands on the network,
+//!   never from the reply's words.
+//! - `GET /api/relay-status?id=<64 hex>` says where a payment stands ([`relay_state`]): settled,
+//!   held (an offline payment the network keeps until its allowance closes) or not there yet.
 //!
 //! The desk holds no keys and can't change anything it forwards: the payment is signed in full,
 //! and a changed byte makes the network refuse it. Anyone may post to it, so it is exempt from
@@ -57,7 +61,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xcr_cli::offline::{RelayOutcome, is_settled, read_relay_code, submit_relay};
+use xcr_cli::offline::{
+    RelayOutcome, RelayRequest, RelayState, is_settled, read_relay_code, relay_state, submit_relay,
+};
 use xcr_sdk::text_parts::{PartCollector, PartProgress, parse_part};
 use xcr_types::Hash32;
 
@@ -70,6 +76,11 @@ const MAX_PARTIAL_CODES: usize = 512;
 const PARTIAL_CODE_TTL_SECS: u64 = 86_400;
 /// Most codes waiting for the node.
 const MAX_QUEUED: usize = 4_096;
+/// Payments passed on that the desk remembers, so their status can be looked up where the
+/// network keeps it (an offline payment is a claim against its allowance, not a transaction).
+const MAX_REMEMBERED: usize = 4_096;
+/// How long a passed-on payment is remembered for status lookups.
+const REMEMBER_SECS: u64 = 7 * 86_400;
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
@@ -83,10 +94,40 @@ fn now_unix() -> u64 {
 /// What happened to one code posted to the desk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeskResult {
-    Accepted { tx_id: Hash32, message: String },
-    Refused { tx_id: Hash32, message: String },
-    Queued { tx_id: Hash32 },
-    WaitingForParts { have: usize, of: usize },
+    /// The network took it: settled, or an offline payment paid.
+    Accepted {
+        tx_id: Hash32,
+        message: String,
+    },
+    /// An offline payment the network recorded but holds until its allowance closes, because
+    /// the payer signed the same money twice.
+    Held {
+        tx_id: Hash32,
+    },
+    /// The network had it already: someone passed it on first.
+    AlreadySettled {
+        tx_id: Hash32,
+    },
+    /// The network holds it for its next seal; the desk sends it again until it settles.
+    Pending {
+        tx_id: Hash32,
+    },
+    Refused {
+        tx_id: Hash32,
+        message: String,
+    },
+    /// The network can't be reached; queued.
+    Queued {
+        tx_id: Hash32,
+    },
+    /// The node was reached but said nothing about the payment; queued.
+    NoAnswer {
+        tx_id: Hash32,
+    },
+    WaitingForParts {
+        have: usize,
+        of: usize,
+    },
     Invalid(String),
 }
 
@@ -97,6 +138,22 @@ impl DeskResult {
                 r#"{{"status":"accepted","tx_id":"{}","message":"{}"}}"#,
                 tx_id.to_hex(),
                 json_escape(message)
+            ),
+            Self::Held { tx_id } => format!(
+                r#"{{"status":"held","tx_id":"{}","message":"the network holds this offline payment until its allowance closes, because the payer signed the same money twice"}}"#,
+                tx_id.to_hex()
+            ),
+            Self::AlreadySettled { tx_id } => format!(
+                r#"{{"status":"already_settled","tx_id":"{}","message":"the network already has this payment"}}"#,
+                tx_id.to_hex()
+            ),
+            Self::Pending { tx_id } => format!(
+                r#"{{"status":"pending","tx_id":"{}","message":"the network will run it at its next seal; it will be sent again until it settles"}}"#,
+                tx_id.to_hex()
+            ),
+            Self::NoAnswer { tx_id } => format!(
+                r#"{{"status":"queued","tx_id":"{}","message":"the network gave no answer about this payment; it will be sent again"}}"#,
+                tx_id.to_hex()
             ),
             Self::Refused { tx_id, message } => format!(
                 r#"{{"status":"refused","tx_id":"{}","message":"{}"}}"#,
@@ -121,6 +178,8 @@ pub struct RelayDesk {
     partial: BTreeMap<String, (PartCollector, u64)>,
     queue: Vec<String>,
     queue_path: Option<PathBuf>,
+    /// Payments passed on lately, by id, with when: for [`Self::status_json`].
+    remembered: BTreeMap<Hash32, (RelayRequest, u64)>,
 }
 
 impl RelayDesk {
@@ -142,6 +201,7 @@ impl RelayDesk {
             partial: BTreeMap::new(),
             queue,
             queue_path,
+            remembered: BTreeMap::new(),
         }
     }
 
@@ -217,60 +277,112 @@ impl RelayDesk {
             Ok(r) => r,
             Err(e) => return DeskResult::Invalid(e),
         };
-        match submit_relay(self.node, &r, SUBMIT_TIMEOUT) {
-            RelayOutcome::Accepted { tx_id, message } => DeskResult::Accepted { tx_id, message },
-            RelayOutcome::Refused { tx_id, message } => DeskResult::Refused { tx_id, message },
-            RelayOutcome::Unreachable { tx_id } => {
-                let code = code.trim().to_owned();
-                if !self.queue.contains(&code) && self.queue.len() < MAX_QUEUED {
-                    self.queue.push(code);
-                    self.save_queue();
-                }
-                DeskResult::Queued { tx_id }
+        let outcome = submit_relay(self.node, &r, SUBMIT_TIMEOUT);
+        self.remember(r);
+        if outcome.try_again_later() {
+            let code = code.trim().to_owned();
+            if !self.queue.contains(&code) && self.queue.len() < MAX_QUEUED {
+                self.queue.push(code);
+                self.save_queue();
             }
+        }
+        match outcome {
+            RelayOutcome::Accepted { tx_id, message } => DeskResult::Accepted { tx_id, message },
+            RelayOutcome::Held { tx_id } => DeskResult::Held { tx_id },
+            RelayOutcome::AlreadySettled { tx_id } => DeskResult::AlreadySettled { tx_id },
+            RelayOutcome::Pending { tx_id } => DeskResult::Pending { tx_id },
+            RelayOutcome::Refused { tx_id, message } => DeskResult::Refused { tx_id, message },
+            RelayOutcome::Unreachable { tx_id } => DeskResult::Queued { tx_id },
+            RelayOutcome::NoAnswer { tx_id } => DeskResult::NoAnswer { tx_id },
         }
     }
 
-    /// Sends queued codes again. Stops at the first that still can't reach the node.
+    /// Keeps `r` for status lookups, forgetting old entries and, past [`MAX_REMEMBERED`], the
+    /// oldest.
+    fn remember(&mut self, r: RelayRequest) {
+        let now = now_unix();
+        self.remembered
+            .retain(|_, (_, t)| now.saturating_sub(*t) < REMEMBER_SECS);
+        if !self.remembered.contains_key(&r.tx_id) && self.remembered.len() >= MAX_REMEMBERED {
+            let oldest = self
+                .remembered
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| *k);
+            if let Some(k) = oldest {
+                self.remembered.remove(&k);
+            }
+        }
+        self.remembered.insert(r.tx_id, (r, now));
+    }
+
+    /// Sends queued codes again, in order. A code stays queued while the network can't be
+    /// reached, gives no answer, or holds it for its next seal ([`RelayOutcome::try_again_later`]);
+    /// it leaves the queue once the network has it or refuses it. Stops at the first code that
+    /// can't reach the node. Returns how many left the queue.
     pub fn retry_queue(&mut self) -> usize {
-        let mut sent = 0;
-        while let Some(code) = self.queue.first().cloned() {
+        let mut done = 0;
+        let mut keep = Vec::with_capacity(self.queue.len());
+        let mut waiting = std::mem::take(&mut self.queue).into_iter();
+        for code in waiting.by_ref() {
             let Ok(r) = read_relay_code(&code) else {
-                self.queue.remove(0);
+                done += 1;
                 continue;
             };
-            match submit_relay(self.node, &r, SUBMIT_TIMEOUT) {
-                RelayOutcome::Unreachable { .. } => break,
-                _ => {
-                    self.queue.remove(0);
-                    sent += 1;
+            let outcome = submit_relay(self.node, &r, SUBMIT_TIMEOUT);
+            self.remember(r);
+            if outcome.try_again_later() {
+                keep.push(code);
+                if matches!(outcome, RelayOutcome::Unreachable { .. }) {
+                    break;
                 }
+            } else {
+                done += 1;
             }
         }
-        if sent > 0 {
+        keep.extend(waiting);
+        self.queue = keep;
+        if done > 0 {
             self.save_queue();
         }
-        sent
+        done
     }
 
-    /// `{"id":…,"settled":true|false,"queued":…}`; `settled` is `null` when the node can't be
+    /// `{"id":…,"settled":true|false|null,"held":true|false,"queued":…}`. A payment this desk
+    /// passed on is looked for where the network keeps it ([`relay_state`]): a relayed payment
+    /// on the ledger, an offline payment in its allowance's record, where it may be `held`. Any
+    /// other id is looked up as a transaction. `settled` is `null` when the node can't be
     /// reached.
     pub fn status_json(&self, id_hex: &str) -> String {
         let Some(id) = xcr_sdk::hex_decode_array::<32>(id_hex.trim()).map(Hash32::from_bytes)
         else {
             return r#"{"error":"id must be 64 hex characters"}"#.to_owned();
         };
-        let queued = self
+        let queued_request = self
             .queue
             .iter()
-            .any(|c| read_relay_code(c).is_ok_and(|r| r.tx_id == id));
-        let settled = match is_settled(self.node, &id) {
-            Some(true) => "true",
-            Some(false) => "false",
-            None => "null",
+            .filter_map(|c| read_relay_code(c).ok())
+            .find(|r| r.tx_id == id);
+        let queued = queued_request.is_some();
+        let known = queued_request.or_else(|| self.remembered.get(&id).map(|(r, _)| r.clone()));
+        let state = match &known {
+            Some(r) => relay_state(self.node, r),
+            None => is_settled(self.node, &id).map(|settled| {
+                if settled {
+                    RelayState::Settled
+                } else {
+                    RelayState::NotThere
+                }
+            }),
+        };
+        let (settled, held) = match state {
+            Some(RelayState::Settled) => ("true", false),
+            Some(RelayState::Held) => ("false", true),
+            Some(RelayState::NotThere) => ("false", false),
+            None => ("null", false),
         };
         format!(
-            r#"{{"id":"{}","settled":{settled},"queued":{queued}}}"#,
+            r#"{{"id":"{}","settled":{settled},"held":{held},"queued":{queued}}}"#,
             id.to_hex()
         )
     }

@@ -45,7 +45,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 
 use xcr_cli::offline::{OfflineAction, OfflineCtx, OfflineView, offline_receive_link, run};
-use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
+use xcr_cli::{WalletFile, cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::http_request;
 use xcr_gateway::relay::{DeskResult, RelayDesk, serve_relay};
 use xcr_net::NodeRpcResponse;
@@ -111,7 +111,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
-    match cli_get_balance(wallet, node).unwrap().1 {
+    match cli_get_balance(&WalletFile::new(wallet), node).unwrap().1 {
         NodeRpcResponse::PocketInfo { balance, .. } => balance,
         other => panic!("{other:?}"),
     }
@@ -158,10 +158,10 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
     let sender_seed = [0x71; 32];
     let sender_w = dir.join("sender.wallet");
     let shop_w = dir.join("shop.wallet");
-    cli_init_wallet(&sender_w, sender_seed, node).unwrap();
+    cli_init_wallet(&WalletFile::new(&sender_w), sender_seed, node).unwrap();
     // The keys come from the wallet's seed on the network the CLI runs for.
     let sender_seed = xcr_cli::cli_keys_seed(&sender_seed);
-    let (shop, _) = cli_init_wallet(&shop_w, [0x72; 32], node).unwrap();
+    let (shop, _) = cli_init_wallet(&WalletFile::new(&shop_w), [0x72; 32], node).unwrap();
     let shop_start = balance(&shop_w, node);
 
     // The sender has no data connection: it signs, and gets the code as text messages.
