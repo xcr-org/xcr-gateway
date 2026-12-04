@@ -61,6 +61,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{ct_eq_slice, os_random_32};
@@ -75,14 +78,74 @@ pub fn token_path_for_wallet(wallet: &Path, network: NetworkProfile) -> PathBuf 
     xcr_cli::sidecar_path_for_network(wallet, network, TOKEN_FILE_NAME)
 }
 
+/// Name of the agent token file (beside the wallet file, like [`TOKEN_FILE_NAME`]).
+pub const AGENT_TOKEN_FILE_NAME: &str = "agent-token";
+
+/// Where the live gateway keeps the **agent token** for `wallet` on `network`: the token an MCP
+/// client sends (`Authorization: Bearer`) to reach `POST /mcp`, and nothing else on the wallet
+/// listener. A new one is written at every start, owner-only, like the operator token.
+///
+/// An AI agent can be talked into things by what it reads (prompt injection), so it never gets
+/// the operator token, which opens everything: sending from the owner's Pocket, the recovery
+/// words, the agent's own spending policy. With the agent token it can only ask `/mcp`, whose
+/// budget, approvals and rate limit the gateway enforces (`crate::agent_pay`).
+pub fn agent_token_path_for_wallet(wallet: &Path, network: NetworkProfile) -> PathBuf {
+    xcr_cli::sidecar_path_for_network(wallet, network, AGENT_TOKEN_FILE_NAME)
+}
+
 /// Where the standalone gateway keeps the operator token: `--data-dir`/[`TOKEN_FILE_NAME`].
 pub fn token_path_for_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(TOKEN_FILE_NAME)
 }
 
 /// The secret that admits the operator to the wallet listener: 256 random bits, as 64 hex digits.
-#[derive(Clone, PartialEq, Eq)]
-pub struct OperatorToken(String);
+///
+/// It may also carry a one-time login code ([`Self::write_login_launcher`]), shared by its
+/// clones: the gateway's door honours the code once, and only for a short while.
+#[derive(Clone)]
+pub struct OperatorToken(String, Option<Arc<OneTimeLogin>>);
+
+impl PartialEq for OperatorToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for OperatorToken {}
+
+/// How long the login code in a launcher page ([`OperatorToken::write_login_launcher`]) works,
+/// and how long the page stays on disk if it is never used.
+pub const LOGIN_LAUNCHER_TTL: Duration = Duration::from_secs(60);
+
+/// A login code that opens one browser session, once, within [`LOGIN_LAUNCHER_TTL`] of being
+/// made, and the launcher page that holds it, which is deleted as soon as the code is used or
+/// has expired.
+struct OneTimeLogin {
+    code: String,
+    made: Instant,
+    page: PathBuf,
+    used: AtomicBool,
+}
+
+impl OneTimeLogin {
+    /// True, once, for the right code within the time allowed; the page is deleted then.
+    fn redeem(&self, presented: &str) -> bool {
+        if self.made.elapsed() > LOGIN_LAUNCHER_TTL
+            || !ct_eq_slice(presented.as_bytes(), self.code.as_bytes())
+        {
+            return false;
+        }
+        let first = !self.used.swap(true, Ordering::SeqCst);
+        if first {
+            self.forget_page();
+        }
+        first
+    }
+
+    fn forget_page(&self) {
+        let _ = fs::remove_file(&self.page);
+    }
+}
 
 impl std::fmt::Debug for OperatorToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,20 +158,48 @@ impl OperatorToken {
     /// readable and writable by its owner only (mode `0600` on Unix), and is written under a
     /// temporary name first, so a reader never sees half a token.
     pub fn issue(path: &Path) -> io::Result<Self> {
-        let token = Self(Hash32(os_random_32()).to_hex());
+        let token = Self(Hash32(os_random_32()).to_hex(), None);
         write_owner_only(path, format!("{}\n", token.0).as_bytes())?;
         Ok(token)
     }
 
-    /// Writes a page to `path` (owner-only, like the token file) that sends the browser on to
-    /// [`Self::login_url`]. `--open` opens this file rather than the login URL itself, so the
-    /// token never appears on a command line, where other users of the computer could read it.
-    pub fn write_login_launcher(&self, wallet_addr: SocketAddr, path: &Path) -> io::Result<()> {
-        let url = self.login_url(wallet_addr);
+    /// Writes a page to `path` (owner-only, like the token file) that logs a browser in to the
+    /// wallet listener at `wallet_addr`. `--open` opens this file rather than a login URL, so no
+    /// secret ever appears on a command line, where other users of the computer could read it.
+    ///
+    /// The page does not hold the operator token. It holds a fresh one-time login code, which
+    /// this token (and every clone of it, the gateway's door included) honours once at
+    /// `POST /api/login`, within [`LOGIN_LAUNCHER_TTL`]. The page is deleted the moment the code
+    /// is used, and after [`LOGIN_LAUNCHER_TTL`] if it never is, so a copy that a backup,
+    /// search index or the browser's session-restore file picked up opens nothing.
+    pub fn write_login_launcher(&mut self, wallet_addr: SocketAddr, path: &Path) -> io::Result<()> {
+        let login = Arc::new(OneTimeLogin {
+            code: Hash32(os_random_32()).to_hex(),
+            made: Instant::now(),
+            page: path.to_owned(),
+            used: AtomicBool::new(false),
+        });
+        let url = format!("http://{wallet_addr}/login#{}", login.code);
         let page = format!(
             "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><title>Credits wallet</title><script>location.replace({url:?});</script><p>Opening the wallet&hellip;</p>\n"
         );
-        write_owner_only(path, page.as_bytes())
+        write_owner_only(path, page.as_bytes())?;
+        let expiring = Arc::clone(&login);
+        let _ = std::thread::Builder::new()
+            .name("xcr-login-launcher".into())
+            .spawn(move || {
+                std::thread::sleep(LOGIN_LAUNCHER_TTL);
+                expiring.used.store(true, Ordering::SeqCst);
+                expiring.forget_page();
+            });
+        self.1 = Some(login);
+        Ok(())
+    }
+
+    /// Whether `presented` is this token's one-time login code, still unused and in time. Uses
+    /// it up: a second call with the same code is `false`.
+    fn redeem_login_code(&self, presented: &str) -> bool {
+        self.1.as_ref().is_some_and(|l| l.redeem(presented))
     }
 
     /// Reads the token a running gateway wrote to `path` (for scripts and tests).
@@ -116,7 +207,7 @@ impl OperatorToken {
         let text = fs::read_to_string(path)?;
         let t = text.trim();
         if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-            Ok(Self(t.to_owned()))
+            Ok(Self(t.to_owned(), None))
         } else {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -130,9 +221,10 @@ impl OperatorToken {
         &self.0
     }
 
-    /// The address that logs a browser in to the wallet listener at `wallet_addr`. The token is
-    /// in the fragment, so it never reaches a server log or a `Referer`. Hand it to a browser
-    /// through [`Self::write_login_launcher`], not on a command line.
+    /// The address that logs a browser in to the wallet listener at `wallet_addr` with the
+    /// operator token itself. The token is in the fragment, so it never reaches a server log or
+    /// a `Referer`. Never hand it to a browser on a command line; `--open` uses a one-time code
+    /// instead ([`Self::write_login_launcher`]).
     pub fn login_url(&self, wallet_addr: SocketAddr) -> String {
         format!("http://{wallet_addr}/login#{}", self.0)
     }
@@ -156,7 +248,7 @@ pub fn operator_request(
 /// Writes `contents` to `path`, replacing it, as a file only its owner can read or write
 /// (mode `0600` on Unix; on other systems the file takes the folder's permissions). It is
 /// written under a temporary name first, so a reader never sees half of it.
-fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -184,12 +276,22 @@ fn write_owner_only(path: &Path, contents: &[u8]) -> io::Result<()> {
     written
 }
 
+/// The token in `Authorization: Bearer <token>`, if the request has one.
+fn bearer(raw_http: &str) -> Option<&str> {
+    crate::http_guard::header(raw_http, "authorization").and_then(|v| {
+        let (scheme, rest) = v.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+    })
+}
+
 /// Browser sessions kept at once; logging in again past this forgets the oldest.
 const MAX_SESSIONS: usize = 16;
 
 /// The wallet listener's door: the operator token and the browser sessions it has opened.
 pub(crate) struct OperatorGate {
     token: OperatorToken,
+    /// The agent token ([`agent_token_path_for_wallet`]): `POST /mcp` only.
+    agent: Option<OperatorToken>,
     /// The session cookie's name. Cookies are shared by every port of a host, so it names the
     /// port: two gateways on one computer keep their own sessions.
     cookie_name: String,
@@ -247,19 +349,35 @@ impl OperatorGate {
     pub(crate) fn new(token: OperatorToken, port: u16) -> Self {
         Self {
             token,
+            agent: None,
             cookie_name: format!("xcr_wallet_{port}"),
             sessions: VecDeque::new(),
         }
     }
 
+    /// Lets `agent` in to `POST /mcp`, and only there.
+    pub(crate) fn set_agent_token(&mut self, agent: OperatorToken) {
+        self.agent = Some(agent);
+    }
+
     /// True if the request carries `Authorization: Bearer <the operator token>`.
     fn bearer_ok(&self, raw_http: &str) -> bool {
-        crate::http_guard::header(raw_http, "authorization")
-            .and_then(|v| {
-                let (scheme, rest) = v.split_once(' ')?;
-                scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
-            })
-            .is_some_and(|t| ct_eq_slice(t.as_bytes(), self.token.as_str().as_bytes()))
+        bearer(raw_http).is_some_and(|t| ct_eq_slice(t.as_bytes(), self.token.as_str().as_bytes()))
+    }
+
+    /// True if the request carries `Authorization: Bearer <the agent token>`.
+    fn agent_bearer_ok(&self, raw_http: &str) -> bool {
+        match (&self.agent, bearer(raw_http)) {
+            (Some(agent), Some(t)) => ct_eq_slice(t.as_bytes(), agent.as_str().as_bytes()),
+            _ => false,
+        }
+    }
+
+    /// True if the request carries `Authorization: Bearer <the one-time login code>` from the
+    /// launcher page, unused and in time. Only `POST /api/login` asks, so the code opens one
+    /// browser session and nothing else.
+    fn login_code_ok(&self, raw_http: &str) -> bool {
+        bearer(raw_http).is_some_and(|code| self.token.redeem_login_code(code))
     }
 
     /// True if the request carries a session cookie this gateway issued.
@@ -300,7 +418,7 @@ impl OperatorGate {
                 );
             }
             ("POST", "/api/login") => {
-                if !self.bearer_ok(raw_http) {
+                if !self.bearer_ok(raw_http) && !self.login_code_ok(raw_http) {
                     return Admission::Answer(
                         "401 Unauthorized",
                         "application/json",
@@ -324,6 +442,10 @@ impl OperatorGate {
                 );
             }
             ("GET", "/micropass") => return Admission::Open,
+            // An MCP client, with the agent token: this route and no other.
+            ("POST", "/mcp") if self.agent_bearer_ok(raw_http) => {
+                return Admission::Operator { bearer: true };
+            }
             _ => {}
         }
         if self.bearer_ok(raw_http) {
@@ -449,16 +571,110 @@ mod tests {
         let url = b.login_url("127.0.0.1:8081".parse().unwrap());
         assert_eq!(url, format!("http://127.0.0.1:8081/login#{}", b.as_str()));
         let launcher = dir.join("operator-token.html");
+        let mut b = b;
         b.write_login_launcher("127.0.0.1:8081".parse().unwrap(), &launcher)
             .unwrap();
-        assert!(fs::read_to_string(&launcher).unwrap().contains(&url));
+        // The launcher holds a one-time code, never the operator token.
+        let page = fs::read_to_string(&launcher).unwrap();
+        assert!(page.contains("http://127.0.0.1:8081/login#"));
+        assert!(!page.contains(b.as_str()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&launcher).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         }
-        fs::remove_file(&launcher).unwrap();
+        let _ = fs::remove_file(&launcher);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The agent token opens `POST /mcp` and nothing else: not the wallet's other routes, not
+    /// a browser session.
+    #[test]
+    fn the_agent_token_opens_mcp_and_nothing_else() {
+        let dir = temp("agent");
+        let token = OperatorToken::issue(&dir.join("t")).unwrap();
+        let agent = OperatorToken::issue(&dir.join("a")).unwrap();
+        let mut gate = OperatorGate::new(token, 8081);
+        gate.set_agent_token(agent.clone());
+        let auth = format!("Authorization: Bearer {}\r\n", agent.as_str());
+        assert!(matches!(
+            gate.check("POST", "/mcp", &req("POST", "/mcp", &auth)),
+            Admission::Operator { bearer: true }
+        ));
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/api/state"),
+            ("POST", "/api/pay"),
+            ("GET", "/api/backup"),
+            ("POST", "/rpc"),
+            ("GET", "/api/agent"),
+            ("POST", "/api/agent/policy"),
+            ("POST", "/api/agent/approve"),
+            ("POST", "/api/login"),
+            ("GET", "/mcp"),
+        ] {
+            assert!(
+                matches!(
+                    gate.check(method, path, &req(method, path, &auth)),
+                    Admission::Answer("401 Unauthorized", ..)
+                ),
+                "{method} {path}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The launcher page `--open` writes opens one browser session, once: its code is no
+    /// bearer token, and the page is gone as soon as it has been used.
+    #[test]
+    fn the_launcher_code_logs_in_once_and_the_page_is_deleted() {
+        let dir = temp("launcher");
+        let mut token = OperatorToken::issue(&dir.join("t")).unwrap();
+        let page = dir.join("t.html");
+        token
+            .write_login_launcher("127.0.0.1:8081".parse().unwrap(), &page)
+            .unwrap();
+        let html = fs::read_to_string(&page).unwrap();
+        let code = html
+            .split("/login#")
+            .nth(1)
+            .and_then(|rest| rest.get(..64))
+            .unwrap()
+            .to_owned();
+        let mut gate = OperatorGate::new(token.clone(), 8081);
+        let bearer = format!("Authorization: Bearer {code}\r\n");
+        // Not a bearer token for anything else.
+        assert!(matches!(
+            gate.check("GET", "/api/state", &req("GET", "/api/state", &bearer)),
+            Admission::Answer("401 Unauthorized", ..)
+        ));
+        let login = |gate: &mut OperatorGate| {
+            gate.check("POST", "/api/login", &req("POST", "/api/login", &bearer))
+        };
+        assert!(matches!(login(&mut gate), Admission::Answer("200 OK", ..)));
+        assert!(
+            !page.exists(),
+            "the launcher page is deleted when its code is used"
+        );
+        // A second use, a copy of the page restored from anywhere, opens nothing.
+        assert!(matches!(
+            login(&mut gate),
+            Admission::Answer("401 Unauthorized", ..)
+        ));
+        // The operator token itself still logs in.
+        assert!(matches!(
+            gate.check(
+                "POST",
+                "/api/login",
+                &req(
+                    "POST",
+                    "/api/login",
+                    &format!("Authorization: Bearer {}\r\n", token.as_str())
+                )
+            ),
+            Admission::Answer("200 OK", ..)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

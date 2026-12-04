@@ -54,6 +54,56 @@ fn try_open_browser(url: &str) {
     }
 }
 
+/// Why a secret given as a command-line value is refused: every user of the computer can read
+/// a process's command line (`ps`, `/proc/<pid>/cmdline`), and shells keep it in their history.
+fn secret_flag_refused(flag: &str) -> String {
+    let instead = if flag == "--password" {
+        "--password-file FILE (a file only you can read) or --password-stdin (one line on standard input)"
+    } else {
+        "--webhook-secret-file FILE (a file only you can read) or the XCR_WEBHOOK_SECRET environment variable"
+    };
+    format!(
+        "{flag} is not accepted: a secret on the command line can be read by every user of this computer in the process list. Use {instead}."
+    )
+}
+
+/// The text of a secret file, without the line break at its end. Exits if it cannot be read or
+/// is empty.
+fn read_secret_file(flag: &str, path: &str) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("{flag} {path}: {e}");
+        process::exit(2);
+    });
+    let secret = strip_line_break(&text).to_owned();
+    if secret.is_empty() {
+        eprintln!("{flag} {path}: the file is empty");
+        process::exit(2);
+    }
+    secret
+}
+
+/// One line from standard input, without its line break (`--password-stdin`).
+fn read_secret_line_from_stdin() -> String {
+    let mut line = String::new();
+    if let Err(e) = std::io::stdin().read_line(&mut line) {
+        eprintln!("--password-stdin: {e}");
+        process::exit(2);
+    }
+    let secret = strip_line_break(&line).to_owned();
+    if secret.is_empty() {
+        eprintln!("--password-stdin: standard input is empty");
+        process::exit(2);
+    }
+    secret
+}
+
+/// `text` without one `\n` or `\r\n` at its end: editors add one, and it is not part of the
+/// secret.
+fn strip_line_break(text: &str) -> &str {
+    let t = text.strip_suffix('\n').unwrap_or(text);
+    t.strip_suffix('\r').unwrap_or(t)
+}
+
 /// Where the public listener binds when neither `--http` nor `--wallet-http` is given.
 const DEFAULT_PUBLIC_ADDR: &str = "127.0.0.1:8080";
 
@@ -101,29 +151,35 @@ fn bind_gateway_listeners(public: Option<&str>, wallet: Option<&str>) -> Gateway
 }
 
 /// Issues the wallet listener's operator token (`xcr_gateway::operator`) at `token_path`, if
-/// there is a wallet listener, prints where each listener is, and returns the token with the
-/// page that logs a browser in (for `--open`). The token itself is never printed: terminal output often ends up in
-/// service logs. It is in the file, which only this user can read.
+/// there is a wallet listener, prints where each listener is, and returns the token, with the
+/// page that logs a browser in when `open` (`--open`) asks for one. The token itself is never
+/// printed: terminal output often ends up in service logs. It is in the file, which only this
+/// user can read.
 fn print_listeners(
     listeners: &GatewayListeners,
     token_path: &std::path::Path,
-) -> Option<(OperatorToken, String)> {
+    open: bool,
+) -> Option<(OperatorToken, Option<String>)> {
     let login = listeners.wallet_addr().map(|a| {
-        let token = OperatorToken::issue(token_path).unwrap_or_else(|e| {
+        let mut token = OperatorToken::issue(token_path).unwrap_or_else(|e| {
             eprintln!(
                 "failed to write the operator token to {}: {e}",
                 token_path.display()
             );
             process::exit(1);
         });
-        // `--open` opens a launcher page holding the login URL, never the URL itself: a
-        // command line can be read by every user of the computer.
-        let launcher = std::path::PathBuf::from(format!("{}.html", token_path.display()));
-        if let Err(e) = token.write_login_launcher(a, &launcher) {
-            eprintln!("failed to write {}: {e}", launcher.display());
-            process::exit(1);
-        }
-        (token, launcher.display().to_string(), a)
+        // `--open` opens a launcher page holding a one-time login code, never a URL on the
+        // command line, which every user of the computer can read. The page is deleted once
+        // used, or after a minute.
+        let launcher = open.then(|| {
+            let launcher = std::path::PathBuf::from(format!("{}.html", token_path.display()));
+            if let Err(e) = token.write_login_launcher(a, &launcher) {
+                eprintln!("failed to write {}: {e}", launcher.display());
+                process::exit(1);
+            }
+            launcher.display().to_string()
+        });
+        (token, launcher, a)
     });
     match &login {
         Some((_, _, a)) => {
@@ -141,7 +197,7 @@ fn print_listeners(
         Some(a) => println!("  Public checkout: http://{a}  (shop endpoints only, no wallet)"),
         None => println!("  Public checkout: off  (add --http ADDR to serve customers)"),
     }
-    login.map(|(token, url, _)| (token, url))
+    login.map(|(token, launcher, _)| (token, launcher))
 }
 
 fn main() {
@@ -157,7 +213,8 @@ fn main() {
     let mut wallet_path: Option<PathBuf> = None;
     let mut password_opt: Option<String> = None;
     let mut webhook_url: Option<String> = None;
-    // From `--webhook-secret`, or else `XCR_WEBHOOK_SECRET` (which keeps it out of the process list).
+    // From `--webhook-secret-file`, or else `XCR_WEBHOOK_SECRET`. Never from the command line,
+    // where every user of the computer can read it in the process list.
     let mut webhook_secret: Option<String> = env::var("XCR_WEBHOOK_SECRET")
         .ok()
         .filter(|s| !s.is_empty());
@@ -229,16 +286,24 @@ fn main() {
                 wallet_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
-            "--password" if i + 1 < args.len() => {
-                password_opt = Some(args[i + 1].clone());
+            "--password" | "--webhook-secret" => {
+                eprintln!("{}", secret_flag_refused(&args[i]));
+                process::exit(2);
+            }
+            "--password-file" if i + 1 < args.len() => {
+                password_opt = Some(read_secret_file("--password-file", &args[i + 1]));
                 i += 2;
+            }
+            "--password-stdin" => {
+                password_opt = Some(read_secret_line_from_stdin());
+                i += 1;
             }
             "--webhook" if i + 1 < args.len() => {
                 webhook_url = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--webhook-secret" if i + 1 < args.len() => {
-                webhook_secret = Some(args[i + 1].clone());
+            "--webhook-secret-file" if i + 1 < args.len() => {
+                webhook_secret = Some(read_secret_file("--webhook-secret-file", &args[i + 1]));
                 i += 2;
             }
             "--stream" if i + 1 < args.len() => {
@@ -284,7 +349,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--wallet-http 127.0.0.1:8081] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook https://HOST/PATH] [--webhook-secret SECRET] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--wallet-http 127.0.0.1:8081] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password-file FILE | --password-stdin] [--webhook https://HOST/PATH] [--webhook-secret-file FILE] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
@@ -307,13 +372,13 @@ fn main() {
         (None, None) => String::new(),
         (Some(_), None) => {
             eprintln!(
-                "--webhook needs a secret to sign notifications with. Set --webhook-secret or XCR_WEBHOOK_SECRET. {MAKE_ONE}"
+                "--webhook needs a secret to sign notifications with. Set --webhook-secret-file FILE or XCR_WEBHOOK_SECRET. {MAKE_ONE}"
             );
             process::exit(2);
         }
         (_, Some(s)) => {
             if let Err(e) = xcr_gateway::webhook::check_webhook_secret(&s) {
-                eprintln!("--webhook-secret: {e}. {MAKE_ONE}");
+                eprintln!("webhook secret: {e}. {MAKE_ONE}");
                 process::exit(2);
             }
             s
@@ -398,10 +463,20 @@ fn main() {
         println!("  Connected Node : {target_node} ({network_label})");
         println!("  Wallet Seed    : {}", w_path.display());
         let listeners = bind_gateway_listeners(public_bind.as_deref(), wallet_bind.as_deref());
-        let login = print_listeners(&listeners, &token_path_for_wallet(&w_path, network));
+        let login = print_listeners(
+            &listeners,
+            &token_path_for_wallet(&w_path, network),
+            open_browser,
+        );
+        if login.is_some() {
+            println!(
+                "  AI agents (MCP): POST /mcp with Authorization: Bearer <token in {}>  (opens /mcp only; set the agent's budget in the wallet page)",
+                xcr_gateway::operator::agent_token_path_for_wallet(&w_path, network).display()
+            );
+        }
         println!("==========================================================================");
-        if let (true, Some((_, url))) = (open_browser, &login) {
-            try_open_browser(url);
+        if let Some((_, Some(launcher))) = &login {
+            try_open_browser(launcher);
         }
         for res in &stream_resources {
             println!(
@@ -436,10 +511,14 @@ fn main() {
     println!("==========================================================================");
     println!("  Credits (∀ / XCR) — Consumer Wallet & Merchant POS Gateway");
     let listeners = bind_gateway_listeners(public_bind.as_deref(), wallet_bind.as_deref());
-    let login = print_listeners(&listeners, &token_path_for_data_dir(&data_dir));
+    let login = print_listeners(
+        &listeners,
+        &token_path_for_data_dir(&data_dir),
+        open_browser,
+    );
     println!("==========================================================================");
-    if let (true, Some((_, url))) = (open_browser, &login) {
-        try_open_browser(url);
+    if let Some((_, Some(launcher))) = &login {
+        try_open_browser(launcher);
     }
 
     if let Err(err) = serve_gateway_with_token(listeners, &data_dir, login.map(|(token, _)| token))
@@ -557,5 +636,28 @@ mod tests {
         let (public, wallet) = (both.public_addr().unwrap(), both.wallet_addr().unwrap());
         assert!(wallet.ip().is_loopback());
         assert_ne!(public.port(), wallet.port());
+    }
+
+    /// Secrets are never taken from the command line, where every user of the computer can
+    /// read them; a file or standard input carries them instead.
+    #[test]
+    fn secrets_are_never_taken_from_the_command_line() {
+        for flag in ["--password", "--webhook-secret"] {
+            let why = secret_flag_refused(flag);
+            assert!(why.contains("process list"), "{why}");
+        }
+        assert!(secret_flag_refused("--password").contains("--password-file"));
+        assert!(secret_flag_refused("--webhook-secret").contains("--webhook-secret-file"));
+        assert_eq!(strip_line_break("s3cret\r\n"), "s3cret");
+        assert_eq!(strip_line_break("s3cret\n"), "s3cret");
+        assert_eq!(strip_line_break("two words "), "two words ");
+        assert_eq!(strip_line_break("a\n\n"), "a\n");
+        let path = std::env::temp_dir().join(format!("xcr-gw-secret-{}", process::id()));
+        std::fs::write(&path, "correct horse battery staple\n").unwrap();
+        assert_eq!(
+            read_secret_file("--password-file", path.to_str().unwrap()),
+            "correct horse battery staple"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

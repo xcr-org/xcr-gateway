@@ -313,6 +313,7 @@ fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentPocket, Address
             max_per_day: Amount::from_bits(200_000),
             allowed_recipients: BTreeSet::new(),
             paused: false,
+            ..ScopedAgentPolicy::default()
         },
         DEVNET,
         node,

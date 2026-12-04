@@ -299,6 +299,12 @@ pub fn serve_live_wallet_gateway_with_options(
         operator_token,
         &crate::operator::token_path_for_wallet(wallet_path, network),
     )?;
+    // MCP clients get a token of their own that opens `/mcp` and nothing else.
+    if let Some(gate) = gate.as_mut() {
+        gate.set_agent_token(crate::operator::OperatorToken::issue(
+            &crate::operator::agent_token_path_for_wallet(wallet_path, network),
+        )?);
+    }
     // Customers' receipts, queued and opened off this thread (`receipt_desk`).
     let mut receipt_desk =
         receipt_desk::ReceiptDesk::start(crate::merchant::receipts_path(wallet_path), node_addr);
@@ -1009,6 +1015,53 @@ pub fn serve_live_wallet_gateway_with_options(
                     Err(_) => Cow::Borrowed(r#"{"cancelled":false}"#),
                 };
                 ("200 OK", "application/json", res)
+            }
+            // The owner's view of the AI agent: its policy, budget and the payments waiting
+            // for approval. Never reachable with the agent token (`crate::operator`).
+            ("GET", "/api/agent") => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(crate::agent_pay::agent_overview_json(
+                        &mut gw.agent_pocket,
+                        now,
+                    )),
+                )
+            }
+            ("POST", "/api/agent/policy") => {
+                let res = match crate::agent_pay::policy_from_query(&gw.agent_pocket.policy, query)
+                {
+                    Ok(policy) => match gw.agent_pocket.set_policy(policy) {
+                        Ok(()) => Cow::Borrowed(r#"{"saved":true}"#),
+                        Err(e) => Cow::Owned(format!(
+                            r#"{{"saved":false,"error":"{}"}}"#,
+                            crate::json_escape(&e.to_string())
+                        )),
+                    },
+                    Err(e) => Cow::Owned(format!(
+                        r#"{{"saved":false,"error":"{}"}}"#,
+                        crate::json_escape(&e)
+                    )),
+                };
+                ("200 OK", "application/json", res)
+            }
+            ("POST", "/api/agent/approve") => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let id = query_param(query, "id").unwrap_or("");
+                let approve = query_param(query, "decision") == Some("approve");
+                let done = gw.agent_pocket.answer_approval(id, approve, now);
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(format!(r#"{{"answered":{done}}}"#)),
+                )
             }
             ("POST", "/mcp") => {
                 let raw_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);

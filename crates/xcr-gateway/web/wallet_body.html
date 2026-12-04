@@ -330,6 +330,27 @@
         <button class="sec" onclick="loadMicropassSites()">Show site budgets</button>
         <div id="mpSites" style="display:grid;gap:6px;max-height:240px;overflow-y:auto;"></div>
       </div>
+
+      <!-- 21. AI agent (MCP): the owner's limits and approvals -->
+      <div class="card">
+        <h2>21. AI agent (MCP) · Limits &amp; approvals</h2>
+        <span style="color:var(--muted);font-size:12px;">An AI agent connected to <code>/mcp</code> with the agent token pays from its own Pocket, within these limits, and can change none of them. A payment above “ask me above” waits here for you. Whatever a web page or email tells the agent, it cannot pay more than this.</span>
+        <div id="agentSummary" class="mono" style="font-size:12px;"></div>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="agentPerCall" placeholder="XCR per payment" style="flex:1" />
+          <input type="text" id="agentPerDay" placeholder="XCR a day" style="flex:1" />
+          <input type="text" id="agentConfirm" placeholder="Ask me above (XCR)" style="flex:1" />
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="agentRate" placeholder="Payments a minute" style="flex:1" />
+          <input type="text" id="agentAllowed" placeholder="Only these recipients (comma-separated, empty = any)" class="mono" style="flex:2" />
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button style="flex:1" onclick="saveAgentPolicy()">Save limits</button>
+          <button class="sec" style="flex:1" onclick="toggleAgentPause()" id="agentPauseBtn">Pause agent</button>
+        </div>
+        <div id="agentApprovals" style="display:grid;gap:6px;max-height:240px;overflow-y:auto;"></div>
+      </div>
     </div>
   </div>
 

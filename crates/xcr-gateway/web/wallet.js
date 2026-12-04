@@ -564,6 +564,71 @@
       if (r.ok) await loadMicropassSites();
     }
 
+    let agentPaused = false;
+    let agentFormFilled = false;
+    async function loadAgent() {
+      const r = await fetch('/api/agent').then(x => x.json()).catch(() => null);
+      if (!r) return;
+      agentPaused = !!r.paused;
+      if (!agentFormFilled) {
+        // The form starts from the current limits, so saving one change keeps the others.
+        agentFormFilled = true;
+        const fill = (id, v) => { const m = String(v).match(/[0-9]+(\.[0-9]+)?/); document.getElementById(id).value = m ? m[0] : ''; };
+        fill('agentPerCall', r.max_per_call);
+        fill('agentPerDay', r.max_per_day);
+        fill('agentConfirm', r.confirm_above);
+        fill('agentRate', r.max_paid_calls_per_minute);
+        document.getElementById('agentAllowed').value = (r.allowed_recipients || []).join(', ');
+      }
+      document.getElementById('agentPauseBtn').textContent = agentPaused ? 'Resume agent' : 'Pause agent';
+      document.getElementById('agentSummary').textContent =
+        `${r.paused ? 'PAUSED · ' : ''}${r.max_per_call} per payment · ${r.max_per_day} a day · asks above ${r.confirm_above} · ${r.max_paid_calls_per_minute} a minute · ${r.spent_today} spent today, ${r.remaining_today} left` +
+        (r.pocket ? ` · agent Pocket ${r.pocket}` : '') +
+        ((r.allowed_recipients || []).length ? ` · only ${r.allowed_recipients.length} recipient(s)` : '');
+      const box = document.getElementById('agentApprovals');
+      box.textContent = '';
+      (r.approvals || []).filter(a => a.state === 'waiting').forEach(a => {
+        const div = document.createElement('div');
+        div.className = 'receipt';
+        const line = document.createElement('div');
+        line.textContent = `The agent asks to pay ${a.amount} (${a.what}) to ${a.recipient} for ${a.resource}`;
+        const yes = document.createElement('button');
+        yes.textContent = 'Approve';
+        yes.onclick = () => answerAgent(a.id, 'approve');
+        const no = document.createElement('button');
+        no.className = 'sec';
+        no.textContent = 'Decline';
+        no.onclick = () => answerAgent(a.id, 'decline');
+        div.appendChild(line);
+        div.appendChild(yes);
+        div.appendChild(no);
+        box.appendChild(div);
+      });
+    }
+    async function saveAgentPolicy() {
+      const q = new URLSearchParams();
+      const put = (k, id) => { const v = document.getElementById(id).value.trim(); if (v !== '') q.set(k, v); };
+      put('max_per_call', 'agentPerCall');
+      put('max_per_day', 'agentPerDay');
+      put('confirm_above', 'agentConfirm');
+      put('max_paid_calls_per_minute', 'agentRate');
+      q.set('allowed_recipients', document.getElementById('agentAllowed').value.trim());
+      const r = await apiPost('/api/agent/policy?' + q.toString());
+      showToast(r.saved ? '✓ Agent limits saved' : (r.error || 'Could not save the limits'));
+      await loadAgent();
+    }
+    async function toggleAgentPause() {
+      const r = await apiPost('/api/agent/policy?paused=' + (!agentPaused));
+      showToast(r.saved ? (agentPaused ? '✓ Agent resumed' : '✓ Agent paused') : (r.error || 'Could not change it'));
+      await loadAgent();
+    }
+    async function answerAgent(id, decision) {
+      await apiPost(`/api/agent/approve?id=${encodeURIComponent(id)}&decision=${decision}`);
+      await loadAgent();
+    }
+    loadAgent();
+    setInterval(loadAgent, 5000);
+
     // Background Zero-Click Stealth Auto-Sweep every 4 seconds:
     setInterval(async () => {
       if (posWatchTimer) return;

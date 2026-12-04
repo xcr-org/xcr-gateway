@@ -320,8 +320,10 @@ fn the_micropass_works_in_a_real_browser() {
     cli_init_wallet(&visitor_wallet, [0xD2; 32], node).unwrap();
     let shop = start_gateway(&shop_wallet, node, true);
     let wallet = start_gateway(&visitor_wallet, node, false);
-    // The visitor signs in to their own wallet the way `--open` does it: a local launcher page
-    // that sends the browser to the login link (`xcr_gateway::operator`).
+    // The visitor signs in to their own wallet through a local page that sends the browser to
+    // the login link (`xcr_gateway::operator`). `--open` writes such a page with a one-time
+    // code only the running gateway knows; this test, outside that process, uses the operator
+    // token's own login link instead.
     let token_path = xcr_gateway::operator::token_path_for_wallet(&visitor_wallet, DEVNET);
     let mut token = None;
     for _ in 0..2400 {
@@ -332,10 +334,16 @@ fn the_micropass_works_in_a_real_browser() {
         thread::sleep(Duration::from_millis(25));
     }
     let launcher = dir.join("login.html");
-    token
+    let login_url = token
         .expect("the visitor's gateway wrote no operator token")
-        .write_login_launcher(wallet, &launcher)
-        .unwrap();
+        .login_url(wallet);
+    fs::write(
+        &launcher,
+        format!(
+            "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\"><script>location.replace({login_url:?});</script>\n"
+        ),
+    )
+    .unwrap();
     let sites: Vec<String> = (0..4)
         .map(|_| format!("http://{}", start_site(shop, wallet)))
         .collect();

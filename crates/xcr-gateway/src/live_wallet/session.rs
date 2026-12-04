@@ -226,12 +226,18 @@ impl LiveWalletGateway {
             sb,
         );
         let derived_agent_seed = domain_hash("XCR.GW.SCOPED_AGENT_SEED.V1", &[sb]).0;
+        // The owner's policy for the agent and what it spent today outlive a restart.
         let agent_pocket = crate::agent_pay::ScopedAgentPocket::new(
             Some(ZeroizingSeed::new(derived_agent_seed)),
             crate::agent_pay::ScopedAgentPolicy::default(),
             network,
             node_addr,
-        );
+        )
+        .with_state_file(xcr_cli::sidecar_path_for_network(
+            &wallet_path,
+            network,
+            "agent-policy",
+        ));
 
         Ok(Self {
             wallet_path,

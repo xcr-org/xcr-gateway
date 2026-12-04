@@ -49,6 +49,16 @@
 //!    - Exposes a zero-dependency **Model Context Protocol (`MCP` `2025-03-26`)** JSON-RPC 2.0
 //!      tool server (`initialize`, `ping`, `tools/list`, `tools/call`) so Claude, Gemini, Codex,
 //!      or local agents can inspect budgets, evaluate `402` challenges, and pay per API call safely.
+//!    - The guardrails are the gateway's, not the agent's: a model that has been talked into
+//!      something by a web page, an email or another tool's output (prompt injection) still
+//!      cannot pay more than they allow. Above [`ScopedAgentPolicy::confirm_above`] a payment
+//!      waits for the owner to approve it in the wallet page ([`PendingApproval`]); paid calls
+//!      are limited per minute; the owner sets the policy, which is kept on disk with the day's
+//!      spending, so a restart does not reset the budget.
+//!    - An MCP client signs in with the **agent token** (`crate::operator`), which opens `/mcp`
+//!      and nothing else on the wallet listener: not sending, not the recovery words, not this
+//!      policy. The agent spends from its own Pocket (derived from the wallet's seed), never
+//!      from the owner's.
 //! 3. **Streams ([`crate::agent_stream`]):** a resource paid for while it streams, over one
 //!    payment channel. The agent's side is [`ScopedAgentPocket::open_stream_channel`],
 //!    [`ScopedAgentPocket::sign_stream_voucher`] and, once a channel has expired,
@@ -58,6 +68,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
@@ -344,12 +355,19 @@ impl Http402Gate {
 }
 
 /// Hard spending guardrails for an autonomous AI agent's scoped Pocket/delegate key.
-#[derive(Clone, Debug)]
+///
+/// The owner sets them (`POST /api/agent/policy` on the wallet listener); the agent cannot.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopedAgentPolicy {
     /// Maximum amount an agent may pay on any single `HTTP 402` or MCP tool call.
     pub max_per_call: Amount,
     /// Maximum cumulative amount an agent may spend within a UTC day (`86,400s`).
     pub max_per_day: Amount,
+    /// A payment (or stream deposit) larger than this is not made until the owner approves it
+    /// in the wallet page ([`PendingApproval`]). Zero: every payment needs approval.
+    pub confirm_above: Amount,
+    /// Most payments and channel openings the agent may make in any 60 seconds.
+    pub max_paid_calls_per_minute: u32,
     /// Optional recipient allowlist (empty = any valid `XCR` stealth/pocket recipient).
     pub allowed_recipients: BTreeSet<String>,
     /// Emergency kill-switch pausing all autonomous payments instantly.
@@ -361,10 +379,53 @@ impl Default for ScopedAgentPolicy {
         Self {
             max_per_call: Amount::from_chips(50).unwrap_or(Amount::from_bits(500_000)), // 0.50 XCR
             max_per_day: Amount::from_credits(5).unwrap_or(Amount::from_bits(5_000_000)), // 5.00 XCR
+            confirm_above: Amount::from_chips(10).unwrap_or(Amount::from_bits(100_000)), // 0.10 XCR
+            max_paid_calls_per_minute: 30,
             allowed_recipients: BTreeSet::new(),
             paused: false,
         }
     }
+}
+
+/// Most payments waiting for the owner's answer at once.
+pub const MAX_PENDING_APPROVALS: usize = 32;
+/// How long a payment waits for the owner's answer before it is forgotten.
+pub const APPROVAL_TTL_SECS: u64 = 15 * 60;
+
+/// Where a payment that needs the owner's approval stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalState {
+    Waiting,
+    Approved,
+    Declined,
+}
+
+impl ApprovalState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Approved => "approved",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+/// A payment the agent asked for that is over [`ScopedAgentPolicy::confirm_above`]. The owner
+/// approves or declines it; the agent then asks again, with the same challenge, and an
+/// approved payment is made once.
+#[derive(Clone, Debug)]
+pub struct PendingApproval {
+    /// `apv_` and 16 hex digits: what the owner's answer names.
+    pub id: String,
+    /// Binds the approval to exactly this payment: its kind, challenge, recipient and amount.
+    key: Hash32,
+    /// `"402 payment"` or `"stream deposit"`.
+    pub what: &'static str,
+    pub recipient: String,
+    pub resource: String,
+    pub amount: Amount,
+    pub asked_unix: u64,
+    pub state: ApprovalState,
 }
 
 /// A payment channel a scoped agent opened to pay for a stream.
@@ -398,6 +459,12 @@ pub struct ScopedAgentPocket {
     /// to reach the seller before the channel is too short for it.
     pub stream_channel_extra_secs: u64,
     stream_channels: Vec<AgentStreamChannel>,
+    /// When the recent payments were made, for [`ScopedAgentPolicy::max_paid_calls_per_minute`].
+    recent_payments: VecDeque<u64>,
+    /// Payments waiting for, or answered by, the owner.
+    approvals: VecDeque<PendingApproval>,
+    /// Where the policy and the day's spending are kept, if anywhere ([`Self::with_state_file`]).
+    state_file: Option<PathBuf>,
 }
 
 impl ScopedAgentPocket {
@@ -417,7 +484,202 @@ impl ScopedAgentPocket {
             node_addr,
             stream_channel_extra_secs: AGENT_CHANNEL_EXTRA_SECS,
             stream_channels: Vec::new(),
+            recent_payments: VecDeque::new(),
+            approvals: VecDeque::new(),
+            state_file: None,
         }
+    }
+
+    /// Keeps the policy and the day's spending in `path` (owner-only), loading what is there
+    /// now. Without it a restart would give the agent a fresh daily budget, and forget the
+    /// owner's policy.
+    pub fn with_state_file(mut self, path: PathBuf) -> Self {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            self.load_state(&text);
+        }
+        self.state_file = Some(path);
+        self
+    }
+
+    fn load_state(&mut self, text: &str) {
+        let mut allowed = BTreeSet::new();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let bits = || v.parse::<u64>().ok().map(Amount::from_bits);
+            match k {
+                "max_per_call_bits" => {
+                    if let Some(a) = bits() {
+                        self.policy.max_per_call = a;
+                    }
+                }
+                "max_per_day_bits" => {
+                    if let Some(a) = bits() {
+                        self.policy.max_per_day = a;
+                    }
+                }
+                "confirm_above_bits" => {
+                    if let Some(a) = bits() {
+                        self.policy.confirm_above = a;
+                    }
+                }
+                "max_paid_calls_per_minute" => {
+                    if let Ok(n) = v.parse() {
+                        self.policy.max_paid_calls_per_minute = n;
+                    }
+                }
+                "paused" => self.policy.paused = v == "true",
+                "allowed_recipient" if !v.is_empty() => {
+                    allowed.insert(v.to_owned());
+                }
+                "day" => {
+                    if let Ok(d) = v.parse() {
+                        self.current_utc_day = d;
+                    }
+                }
+                "spent_today_bits" => {
+                    if let Some(a) = bits() {
+                        self.spent_today = a;
+                    }
+                }
+                "calls_paid_today" => {
+                    if let Ok(n) = v.parse() {
+                        self.calls_paid_today = n;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.policy.allowed_recipients = allowed;
+    }
+
+    fn state_text(&self) -> String {
+        let mut out = format!(
+            "max_per_call_bits={}\nmax_per_day_bits={}\nconfirm_above_bits={}\nmax_paid_calls_per_minute={}\npaused={}\nday={}\nspent_today_bits={}\ncalls_paid_today={}\n",
+            self.policy.max_per_call.bits(),
+            self.policy.max_per_day.bits(),
+            self.policy.confirm_above.bits(),
+            self.policy.max_paid_calls_per_minute,
+            self.policy.paused,
+            self.current_utc_day,
+            self.spent_today.bits(),
+            self.calls_paid_today,
+        );
+        for r in &self.policy.allowed_recipients {
+            out.push_str(&format!("allowed_recipient={r}\n"));
+        }
+        out
+    }
+
+    /// Writes the policy and the day's spending to the state file, if there is one.
+    pub fn save_state(&self) -> std::io::Result<()> {
+        match &self.state_file {
+            Some(path) => crate::operator::write_owner_only(path, self.state_text().as_bytes()),
+            None => Ok(()),
+        }
+    }
+
+    /// Replaces the policy (the owner's call, never the agent's) and saves it.
+    pub fn set_policy(&mut self, policy: ScopedAgentPolicy) -> std::io::Result<()> {
+        self.policy = policy;
+        self.save_state()
+    }
+
+    /// The payments waiting for the owner, and those answered but not yet made.
+    pub fn approvals(&mut self, now: u64) -> Vec<PendingApproval> {
+        self.forget_old_approvals(now);
+        self.approvals.iter().cloned().collect()
+    }
+
+    /// The owner's answer to approval `id`. `false` if there is no such request (any more).
+    pub fn answer_approval(&mut self, id: &str, approve: bool, now: u64) -> bool {
+        self.forget_old_approvals(now);
+        match self
+            .approvals
+            .iter_mut()
+            .find(|a| a.id == id && a.state == ApprovalState::Waiting)
+        {
+            Some(a) => {
+                a.state = if approve {
+                    ApprovalState::Approved
+                } else {
+                    ApprovalState::Declined
+                };
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn forget_old_approvals(&mut self, now: u64) {
+        self.approvals
+            .retain(|a| now.saturating_sub(a.asked_unix) < APPROVAL_TTL_SECS);
+    }
+
+    /// No more than [`ScopedAgentPolicy::max_paid_calls_per_minute`] payments in 60 seconds.
+    fn check_rate(&mut self, now: u64) -> Result<(), String> {
+        while self
+            .recent_payments
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= 60)
+        {
+            self.recent_payments.pop_front();
+        }
+        if self.recent_payments.len() >= self.policy.max_paid_calls_per_minute as usize {
+            return Err(format!(
+                "the agent may make at most {} payments a minute; try again shortly",
+                self.policy.max_paid_calls_per_minute
+            ));
+        }
+        Ok(())
+    }
+
+    /// `Ok` if a payment of `amount` may be made now: it is at most
+    /// [`ScopedAgentPolicy::confirm_above`], or the owner approved exactly this payment (which
+    /// uses the approval up). Otherwise it waits for the owner, and the error says so.
+    fn owner_approval(
+        &mut self,
+        key: Hash32,
+        what: &'static str,
+        recipient: &str,
+        resource: &str,
+        amount: Amount,
+        now: u64,
+    ) -> Result<(), String> {
+        if amount <= self.policy.confirm_above {
+            return Ok(());
+        }
+        self.forget_old_approvals(now);
+        if let Some(at) = self.approvals.iter().position(|a| a.key == key) {
+            let a = &self.approvals[at];
+            return match a.state {
+                ApprovalState::Approved => {
+                    self.approvals.remove(at);
+                    Ok(())
+                }
+                ApprovalState::Declined => Err(format!(
+                    "the owner declined this payment ({}); do not ask again",
+                    a.id
+                )),
+                ApprovalState::Waiting => Err(awaiting_owner(&a.id, amount)),
+            };
+        }
+        if self.approvals.len() >= MAX_PENDING_APPROVALS {
+            return Err("too many payments are waiting for the owner's approval".to_owned());
+        }
+        let id = format!("apv_{}", &Hash32(os_random_16_padded()).to_hex()[..16]);
+        self.approvals.push_back(PendingApproval {
+            id: id.clone(),
+            key,
+            what,
+            recipient: recipient.to_owned(),
+            resource: resource.to_owned(),
+            amount,
+            asked_unix: now,
+            state: ApprovalState::Waiting,
+        });
+        Err(awaiting_owner(&id, amount))
     }
 
     fn roll_day(&mut self, now: u64) {
@@ -488,6 +750,31 @@ impl ScopedAgentPocket {
         now: u64,
     ) -> Result<Http402Credential, String> {
         self.check_challenge(challenge, now)?;
+        if self.agent_seed.is_none() {
+            return Err("no scoped agent key loaded".to_owned());
+        }
+        self.check_rate(now)?;
+        let key = Hash32(
+            domain_hash(
+                "XCR.GW.AGENT.APPROVAL.V1",
+                &[
+                    b"402",
+                    challenge.challenge_id.as_bytes(),
+                    challenge.recipient.as_bytes(),
+                    &challenge.amount.bits().to_le_bytes(),
+                    challenge.mac_hex.as_bytes(),
+                ],
+            )
+            .0,
+        );
+        self.owner_approval(
+            key,
+            "402 payment",
+            &challenge.recipient,
+            &challenge.resource,
+            challenge.amount,
+            now,
+        )?;
         let Some(ref seed) = self.agent_seed else {
             return Err("no scoped agent key loaded".to_owned());
         };
@@ -513,6 +800,8 @@ impl ScopedAgentPocket {
 
         self.spent_today = self.spent_today.saturating_add(challenge.amount);
         self.calls_paid_today = self.calls_paid_today.saturating_add(1);
+        self.recent_payments.push_back(now);
+        let _ = self.save_state();
         let tx_hash = Hash32(
             domain_hash(
                 "XCR.AGENT.402.RECEIPT.V1",
@@ -618,6 +907,30 @@ impl ScopedAgentPocket {
         now: u64,
     ) -> Result<StreamOpenRequest, String> {
         self.check_stream_challenge(challenge, deposit, now)?;
+        if self.agent_seed.is_none() {
+            return Err("no scoped agent key loaded".to_owned());
+        }
+        self.check_rate(now)?;
+        let total = deposit.saturating_add(Self::stream_open_fee());
+        let key = Hash32(
+            domain_hash(
+                "XCR.GW.AGENT.APPROVAL.V1",
+                &[
+                    b"stream",
+                    challenge.to_www_authenticate_header().as_bytes(),
+                    &deposit.bits().to_le_bytes(),
+                ],
+            )
+            .0,
+        );
+        self.owner_approval(
+            key,
+            "stream deposit",
+            &challenge.payee,
+            &challenge.resource,
+            total,
+            now,
+        )?;
         let Some(ref seed) = self.agent_seed else {
             return Err("no scoped agent key loaded".to_owned());
         };
@@ -647,6 +960,8 @@ impl ScopedAgentPocket {
             sign_paychan_open(seed.as_bytes(), &payee, deposit, fee, expiry_unix, salt);
         self.spent_today = self.spent_today.saturating_add(deposit).saturating_add(fee);
         self.calls_paid_today = self.calls_paid_today.saturating_add(1);
+        self.recent_payments.push_back(now);
+        let _ = self.save_state();
         self.stream_channels.push(AgentStreamChannel {
             channel_id,
             payee: challenge.payee.clone(),
@@ -857,10 +1172,12 @@ pub fn handle_mcp_jsonrpc_with_streams(
                 "xcr_agent_budget" => {
                     let rem = agent.remaining_today(now);
                     let text = format!(
-                        r#"{{"paused":{},"max_per_call":"{}","max_per_day":"{}","spent_today":"{}","remaining_today":"{}","calls_paid_today":{}}}"#,
+                        r#"{{"paused":{},"max_per_call":"{}","max_per_day":"{}","confirm_above":"{}","max_paid_calls_per_minute":{},"spent_today":"{}","remaining_today":"{}","calls_paid_today":{}}}"#,
                         agent.policy.paused,
                         agent.policy.max_per_call.format_symbolic(),
                         agent.policy.max_per_day.format_symbolic(),
+                        agent.policy.confirm_above.format_symbolic(),
+                        agent.policy.max_paid_calls_per_minute,
                         agent.spent_today.format_symbolic(),
                         rem.format_symbolic(),
                         agent.calls_paid_today,
@@ -878,7 +1195,8 @@ pub fn handle_mcp_jsonrpc_with_streams(
                         Ok(()) => mcp_tool_ok(
                             &id_raw,
                             &format!(
-                                r#"{{"allowed":true,"challenge_id":"{}","amount":"{}","recipient":"{}","resource":"{}"}}"#,
+                                r#"{{"allowed":true,"needs_owner_approval":{},"challenge_id":"{}","amount":"{}","recipient":"{}","resource":"{}"}}"#,
+                                ch.amount > agent.policy.confirm_above,
                                 json_escape(&ch.challenge_id),
                                 ch.amount.format_symbolic(),
                                 json_escape(&ch.recipient),
@@ -1083,6 +1401,123 @@ fn mcp_err(id_raw: &str, code: i32, msg: &str) -> String {
         r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":{code},"message":"{}"}}}}"#,
         json_escape(msg)
     )
+}
+
+/// The owner's view of the agent (`GET /api/agent`): its Pocket, policy, today's spending and
+/// the payments waiting for approval.
+pub fn agent_overview_json(agent: &mut ScopedAgentPocket, now: u64) -> String {
+    let remaining = agent.remaining_today(now);
+    let pocket = agent
+        .pocket_address()
+        .map_or_else(|| String::from("null"), |a| format!("\"{}\"", Hash32(a.0)));
+    let allowed: Vec<String> = agent
+        .policy
+        .allowed_recipients
+        .iter()
+        .map(|r| format!("\"{}\"", json_escape(r)))
+        .collect();
+    let approvals: Vec<String> = agent
+        .approvals(now)
+        .iter()
+        .map(|a| {
+            format!(
+                r#"{{"id":"{}","what":"{}","recipient":"{}","resource":"{}","amount":"{}","asked_unix":{},"state":"{}"}}"#,
+                a.id,
+                a.what,
+                json_escape(&a.recipient),
+                json_escape(&a.resource),
+                a.amount.format_symbolic(),
+                a.asked_unix,
+                a.state.as_str(),
+            )
+        })
+        .collect();
+    let p = &agent.policy;
+    format!(
+        r#"{{"pocket":{pocket},"paused":{},"max_per_call":"{}","max_per_day":"{}","confirm_above":"{}","max_paid_calls_per_minute":{},"allowed_recipients":[{}],"spent_today":"{}","remaining_today":"{}","calls_paid_today":{},"approvals":[{}]}}"#,
+        p.paused,
+        p.max_per_call.format_symbolic(),
+        p.max_per_day.format_symbolic(),
+        p.confirm_above.format_symbolic(),
+        p.max_paid_calls_per_minute,
+        allowed.join(","),
+        agent.spent_today.format_symbolic(),
+        remaining.format_symbolic(),
+        agent.calls_paid_today,
+        approvals.join(","),
+    )
+}
+
+/// The policy `POST /api/agent/policy?...` asks for: `current` with the fields the query names
+/// changed. `max_per_call`, `max_per_day` and `confirm_above` are decimal XCR,
+/// `max_paid_calls_per_minute` a number, `paused` `true` or `false`, and `allowed_recipients`
+/// a comma-separated list (empty: any recipient).
+pub fn policy_from_query(
+    current: &ScopedAgentPolicy,
+    query: &str,
+) -> Result<ScopedAgentPolicy, String> {
+    let mut p = current.clone();
+    let param = |k: &str| crate::http::query_param(query, k).map(crate::http::percent_decode);
+    let amount = |k: &str, v: String| {
+        xcr_sdk::parse_decimal_xcr(v.trim()).ok_or_else(|| format!("{k}: not an XCR amount"))
+    };
+    if let Some(v) = param("max_per_call") {
+        p.max_per_call = amount("max_per_call", v)?;
+    }
+    if let Some(v) = param("max_per_day") {
+        p.max_per_day = amount("max_per_day", v)?;
+    }
+    if let Some(v) = param("confirm_above") {
+        p.confirm_above = amount("confirm_above", v)?;
+    }
+    if let Some(v) = param("max_paid_calls_per_minute") {
+        p.max_paid_calls_per_minute = v
+            .trim()
+            .parse()
+            .map_err(|_| "max_paid_calls_per_minute: not a number".to_owned())?;
+    }
+    if let Some(v) = param("paused") {
+        p.paused = match v.trim() {
+            "true" => true,
+            "false" => false,
+            _ => return Err("paused: true or false".to_owned()),
+        };
+    }
+    if let Some(v) = param("allowed_recipients") {
+        p.allowed_recipients = v
+            .split(',')
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(bad) = p
+            .allowed_recipients
+            .iter()
+            .find(|r| xcr_sdk::parse_recipient(r).is_err())
+        {
+            return Err(format!(
+                "allowed_recipients: {bad} is not a Credits recipient"
+            ));
+        }
+    }
+    if p.max_per_call > p.max_per_day {
+        return Err("max_per_call cannot be more than max_per_day".to_owned());
+    }
+    Ok(p)
+}
+
+/// What the agent is told while a payment waits for the owner.
+fn awaiting_owner(id: &str, amount: Amount) -> String {
+    format!(
+        "awaiting_owner_approval: {} is more than this agent may pay without asking. The owner has been asked to approve it in the wallet page (approval {id}); call again with the same challenge once they have.",
+        amount.format_symbolic()
+    )
+}
+
+fn os_random_16_padded() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&os_random_16());
+    out
 }
 
 fn now_unix() -> u64 {
@@ -1298,6 +1733,7 @@ mod tests {
             max_per_day: Amount::from_chips(25).unwrap(),  // 0.25 XCR max per day
             allowed_recipients: BTreeSet::new(),
             paused: false,
+            ..ScopedAgentPolicy::default()
         };
         let mut agent = ScopedAgentPocket::new(
             None,
@@ -1328,5 +1764,151 @@ mod tests {
         // Challenge within 0.10 XCR per-call cap passes policy check:
         let small = gate.issue_challenge("/v1/embed", Amount::from_chips(5).unwrap(), now);
         assert!(agent.check_challenge(&small, now).is_ok());
+    }
+
+    /// Above `confirm_above` a payment waits for the owner, and only the owner can answer; an
+    /// approval opens exactly that payment, once.
+    #[test]
+    fn large_agent_payments_wait_for_the_owner() {
+        let mut gate = Http402Gate::with_secret([0x55; 32], "xcrstealth2_shop".to_owned(), "x");
+        let mut agent = ScopedAgentPocket::new(
+            Some(ZeroizingSeed::new([0x42; 32])),
+            ScopedAgentPolicy::default(),
+            NetworkProfile::LocalDevnet,
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let now = now_unix();
+        let big = gate.issue_challenge("/v1/big", Amount::from_chips(20).unwrap(), now);
+        let err = agent.pay_challenge(&big, now).unwrap_err();
+        assert!(err.starts_with("awaiting_owner_approval"), "{err}");
+        let pending = agent.approvals(now);
+        assert_eq!(pending.len(), 1);
+        let id = pending[0].id.clone();
+        assert!(err.contains(&id));
+        // Asking again does not make a second request, and still pays nothing.
+        assert!(agent.pay_challenge(&big, now).unwrap_err().contains(&id));
+        assert_eq!(agent.approvals(now).len(), 1);
+        assert_eq!(agent.spent_today, Amount::ZERO);
+        // The agent has no tool that answers approvals.
+        let tools = handle_mcp_jsonrpc(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            &mut agent,
+            &mut gate,
+        );
+        assert!(!tools.contains("approv"));
+
+        // Declined: the payment is refused for good.
+        assert!(agent.answer_approval(&id, false, now));
+        assert!(
+            agent
+                .pay_challenge(&big, now)
+                .unwrap_err()
+                .contains("declined")
+        );
+        assert!(!agent.answer_approval(&id, true, now), "an answer is final");
+
+        // Approved: exactly that payment goes ahead, once.
+        let other = gate.issue_challenge("/v1/other", Amount::from_chips(20).unwrap(), now);
+        let key = |c: &Http402Challenge| {
+            Hash32(
+                domain_hash(
+                    "XCR.GW.AGENT.APPROVAL.V1",
+                    &[
+                        b"402",
+                        c.challenge_id.as_bytes(),
+                        c.recipient.as_bytes(),
+                        &c.amount.bits().to_le_bytes(),
+                        c.mac_hex.as_bytes(),
+                    ],
+                )
+                .0,
+            )
+        };
+        let ask = |agent: &mut ScopedAgentPocket, c: &Http402Challenge| {
+            agent.owner_approval(
+                key(c),
+                "402 payment",
+                &c.recipient,
+                &c.resource,
+                c.amount,
+                now,
+            )
+        };
+        assert!(ask(&mut agent, &other).is_err());
+        let id2 = agent
+            .approvals(now)
+            .into_iter()
+            .find(|a| a.state == ApprovalState::Waiting)
+            .unwrap()
+            .id;
+        assert!(agent.answer_approval(&id2, true, now));
+        assert!(ask(&mut agent, &other).is_ok());
+        assert!(ask(&mut agent, &other).is_err(), "an approval is used once");
+        // Small payments never wait.
+        let small = gate.issue_challenge("/v1/small", Amount::from_chips(5).unwrap(), now);
+        assert!(ask(&mut agent, &small).is_ok());
+        // Requests the owner never answered are forgotten.
+        assert!(agent.approvals(now + APPROVAL_TTL_SECS).is_empty());
+    }
+
+    #[test]
+    fn agent_payments_are_rate_limited() {
+        let mut agent = ScopedAgentPocket::new(
+            None,
+            ScopedAgentPolicy {
+                max_paid_calls_per_minute: 2,
+                ..ScopedAgentPolicy::default()
+            },
+            NetworkProfile::LocalDevnet,
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        assert!(agent.check_rate(1_000).is_ok());
+        agent.recent_payments.extend([1_000, 1_010]);
+        assert!(agent.check_rate(1_020).is_err());
+        assert!(agent.check_rate(1_060).is_ok());
+    }
+
+    /// The owner's policy and the day's spending survive a restart: the agent does not get a
+    /// fresh budget, and the owner's limits are not reset to the defaults.
+    #[test]
+    fn the_agent_policy_and_spending_are_kept_on_disk() {
+        let path = std::env::temp_dir().join(format!("xcr-agent-policy-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let node: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut a = ScopedAgentPocket::new(
+            None,
+            ScopedAgentPolicy::default(),
+            NetworkProfile::LocalDevnet,
+            node,
+        )
+        .with_state_file(path.clone());
+        let p = policy_from_query(
+            &a.policy,
+            "max_per_call=0.2&max_per_day=1.5&confirm_above=0&max_paid_calls_per_minute=5&paused=true&allowed_recipients=",
+        )
+        .unwrap();
+        a.set_policy(p.clone()).unwrap();
+        a.spent_today = Amount::from_chips(7).unwrap();
+        a.save_state().unwrap();
+        let b = ScopedAgentPocket::new(
+            None,
+            ScopedAgentPolicy::default(),
+            NetworkProfile::LocalDevnet,
+            node,
+        )
+        .with_state_file(path.clone());
+        assert_eq!(b.policy, p);
+        assert_eq!(b.spent_today, Amount::from_chips(7).unwrap());
+        assert_eq!(b.current_utc_day, a.current_utc_day);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
+        assert!(policy_from_query(&p, "max_per_call=2&max_per_day=1").is_err());
+        assert!(policy_from_query(&p, "paused=maybe").is_err());
+        assert!(policy_from_query(&p, "allowed_recipients=not-a-recipient").is_err());
+        let _ = std::fs::remove_file(&path);
     }
 }
