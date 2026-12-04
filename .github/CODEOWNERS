@@ -1,0 +1,9 @@
+# Code owners for xcr-gateway. See xcr-core docs/GOVERNANCE.md §4 and §10.
+#
+# GitHub requests a review from these owners on every pull request. The approval becomes
+# mandatory only once "Require review from Code Owners" is switched on in the branch ruleset,
+# which is not active yet. When the organisation's teams exist, replace @OctoKeights with
+# @xcr-org/maintainers.
+
+*           @OctoKeights
+/.github/   @OctoKeights

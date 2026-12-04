@@ -2,9 +2,9 @@ name: Credits Gateway CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
 
 # The job only reads the repository. Every action is pinned to a commit: to update one,
 # replace the hash and the version comment together.
