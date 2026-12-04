@@ -419,7 +419,11 @@ mod tests {
             "[::1]",
             "localhost:8080",
             "LOCALHOST",
+            "LocalHost:8080",
             "localhost",
+            "[0:0:0:0:0:0:0:1]:8080",
+            "[::ffff:127.0.0.1]:8080",
+            "127.8.9.10:8080",
         ] {
             assert!(host_is_local(&req(&format!("Host: {ok}\r\n"))), "{ok}");
         }
@@ -437,6 +441,23 @@ mod tests {
             "evil.example",
             "127.0.0.1.evil.example:8080",
             "localhost.evil.example",
+            // Only the exact name: a trailing dot, a port that is not one, a user part.
+            "localhost.",
+            "localhost.:8080",
+            "127.0.0.1.",
+            "127.0.0.1.:8080",
+            "localhost:99999999",
+            "localhost:80a",
+            "evil.example@127.0.0.1:8080",
+            "127.0.0.1:8080@evil.example",
+            // Other spellings of an address, which a resolver might read differently.
+            "127.1",
+            "0x7f.0.0.1",
+            "2130706433",
+            "::1",
+            "[::1]:",
+            "[::1]:8080:1",
+            "[::ffff:8.8.8.8]:8080",
             "127.0.0.1:80:80",
             "127.0.0.1:",
             "[::1]x",
@@ -458,5 +479,46 @@ mod tests {
             "abc123"
         ));
         assert!(!has_session_token(&req(""), "abc123"));
+        // Header names in any case; a token that only starts like the real one, or is longer.
+        assert!(has_session_token(&req("x-xcr-csrf: abc123\r\n"), "abc123"));
+        assert!(has_session_token(&req("X-Xcr-Token:abc123\r\n"), "abc123"));
+        assert!(!has_session_token(&req("X-XCR-CSRF: abc12\r\n"), "abc123"));
+        assert!(!has_session_token(
+            &req("X-XCR-CSRF: abc1234\r\n"),
+            "abc123"
+        ));
+        assert!(!has_session_token(&req("X-XCR-CSRF: \r\n"), "abc123"));
+        assert!(!has_session_token(&req("X-XCR-CSRF: \r\n"), ""));
+    }
+
+    #[test]
+    fn the_access_checks_read_header_names_in_any_case() {
+        let local = Some("127.0.0.1".parse().unwrap());
+        for (host, site, origin) in [
+            ("Host", "Sec-Fetch-Site", "Origin"),
+            ("host", "sec-fetch-site", "origin"),
+            ("HOST", "SEC-FETCH-SITE", "ORIGIN"),
+            ("hOsT", "sEc-FeTcH-sItE", "oRiGiN"),
+        ] {
+            let h = format!("{host}: 127.0.0.1:8080\r\n");
+            assert!(host_is_local(&req(&h)), "{host}");
+            assert!(refuse_wallet_request_from(&req(&h), local).is_none());
+            assert!(
+                cross_site(&req(&format!("{h}{site}: cross-site\r\n"))),
+                "{site}"
+            );
+            assert!(
+                cross_site(&req(&format!("{h}{origin}: https://evil.example\r\n"))),
+                "{origin}"
+            );
+            assert!(
+                refuse_wallet_request_from(&req(&format!("{h}{site}: CROSS-SITE\r\n")), local)
+                    .is_some()
+            );
+            assert!(
+                !cross_site(&req(&format!("{h}{origin}: HTTP://127.0.0.1:8080\r\n"))),
+                "{origin}"
+            );
+        }
     }
 }

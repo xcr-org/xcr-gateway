@@ -4,7 +4,7 @@
 //! response (whole, or streamed with `Transfer-Encoding: chunked`), query and JSON string
 //! helpers, the session CSRF token, and a small client that reads a response as it arrives.
 
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -12,8 +12,56 @@ use xcr_crypto::domain_hash;
 
 use crate::http_guard;
 
-/// Streams HTTP/1.1 response headers + body through a stack `BufWriter` without formatting/copying
-/// large HTML or SVG payloads into an intermediate `String`.
+/// How long a client has to take a whole response (or one chunk of a streamed one).
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Writes all of `bytes` within `within`, however slowly the other side reads: the limit is on
+/// the whole write, not on each part of it, so a reader that takes a byte now and then cannot
+/// hold the writer for longer.
+pub(crate) fn write_all_within(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    within: Duration,
+) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let mut written = 0;
+    while written < bytes.len() {
+        let left = within.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(&bytes[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// A whole HTTP/1.1 response as bytes. `extra_headers` is whole `Name: value\r\n` lines.
+pub(crate) fn http_response_bytes(
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + extra_headers.len() + 128);
+    let _ = write!(
+        out,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    out.extend_from_slice(body);
+    out
+}
+
+/// Writes a whole HTTP/1.1 response, giving up after [`WRITE_DEADLINE`].
 pub(crate) fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
@@ -21,14 +69,8 @@ pub(crate) fn write_http_response(
     extra_headers: &str,
     body: &[u8],
 ) {
-    let mut bw = BufWriter::with_capacity(512, stream);
-    let _ = write!(
-        bw,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let _ = bw.write_all(body);
-    let _ = bw.flush();
+    let bytes = http_response_bytes(status, content_type, extra_headers, body);
+    let _ = write_all_within(stream, &bytes, WRITE_DEADLINE);
 }
 
 /// A response sent piece by piece with HTTP/1.1 `Transfer-Encoding: chunked`.
@@ -51,8 +93,7 @@ impl ChunkedResponse {
         let head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_headers}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         );
-        stream.write_all(head.as_bytes())?;
-        stream.flush()?;
+        write_all_within(&mut stream, head.as_bytes(), WRITE_DEADLINE)?;
         Ok(Self { stream })
     }
 
@@ -66,14 +107,12 @@ impl ChunkedResponse {
         write!(frame, "{:x}\r\n", data.len())?;
         frame.extend_from_slice(data);
         frame.extend_from_slice(b"\r\n");
-        self.stream.write_all(&frame)?;
-        self.stream.flush()
+        write_all_within(&mut self.stream, &frame, WRITE_DEADLINE)
     }
 
     /// Ends the response cleanly.
     pub(crate) fn finish(mut self) -> io::Result<()> {
-        self.stream.write_all(b"0\r\n\r\n")?;
-        self.stream.flush()
+        write_all_within(&mut self.stream, b"0\r\n\r\n", WRITE_DEADLINE)
     }
 }
 
@@ -521,27 +560,42 @@ pub(crate) fn check_csrf_request_allowed(raw_http: &str, expected_token: &str) -
     http_guard::has_session_token(raw_http, expected_token)
 }
 
-#[inline]
-fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
+/// Largest request head (request line and headers) the gateway reads.
+pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// How long a client has to send its whole request head, from the moment it connects.
+pub(crate) const HEADER_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a client has to send its whole request, body included, from the moment it connects.
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Headers the gateway's access checks and framing rely on. A request that carries one of them
+/// twice is refused: which copy counts must never depend on who reads the request (this gateway,
+/// or a proxy in front of it).
+const SINGLE_HEADERS: [&str; 10] = [
+    "host",
+    "content-length",
+    "origin",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "x-xcr-csrf",
+    "x-xcr-token",
+    "authorization",
+    "x-xcr-payment",
+];
+
+/// Optional whitespace around a header value: space and horizontal tab only (RFC 9110).
+fn trim_ows(mut s: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = s {
+        s = rest;
     }
-    while let Some((&last, rest)) = s.split_last() {
-        if last.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
+    while let [rest @ .., b' ' | b'\t'] = s {
+        s = rest;
     }
     s
 }
 
-#[inline]
-fn parse_usize_ascii(bytes: &[u8]) -> Option<usize> {
+/// A `Content-Length` value: decimal digits and nothing else (no sign, no list, no overflow).
+fn parse_content_length(bytes: &[u8]) -> Option<usize> {
     if bytes.is_empty() {
         return None;
     }
@@ -555,6 +609,119 @@ fn parse_usize_ascii(bytes: &[u8]) -> Option<usize> {
     Some(acc)
 }
 
+/// A header name character (`tchar`, RFC 9110).
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// The lines of a request head, or `None` if any CR or LF is not part of a CRLF pair.
+fn head_lines(head: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut lines = Vec::new();
+    let mut rest = head;
+    while let Some(i) = rest.windows(2).position(|w| w == b"\r\n") {
+        lines.push(&rest[..i]);
+        rest = &rest[i + 2..];
+    }
+    lines.push(rest);
+    lines
+        .iter()
+        .all(|l| !l.contains(&b'\r') && !l.contains(&b'\n'))
+        .then_some(lines)
+}
+
+/// What the request head says about the body.
+#[derive(Debug, PartialEq, Eq)]
+struct RequestHead {
+    content_length: usize,
+    wants_continue: bool,
+}
+
+type Rejection = (&'static str, &'static str);
+
+/// Checks a request head (everything before the blank line) and reads its framing.
+///
+/// The gateway reads one request per connection and closes it, so nothing a client sends after
+/// its request is ever read as a second one. This check is what keeps the *first* one unambiguous:
+/// a head that two HTTP readers could understand differently is refused, not interpreted. Lines
+/// end in CRLF, the request line is `METHOD /target HTTP/1.x`, every header is `name: value` with
+/// no space before the colon and no folded lines, only printable ASCII appears, any
+/// `Transfer-Encoding` is refused, and `Content-Length` is plain digits, given once.
+fn parse_request_head(head: &[u8]) -> Result<RequestHead, Rejection> {
+    const BAD: &str = "400 Bad Request";
+    if head
+        .iter()
+        .any(|&b| !(b == b'\r' || b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b)))
+    {
+        return Err((
+            BAD,
+            "request head contains bytes that are not printable ASCII",
+        ));
+    }
+    let Some(lines) = head_lines(head) else {
+        return Err((BAD, "request lines must end in CRLF"));
+    };
+    let mut seen = [false; SINGLE_HEADERS.len()];
+    let mut content_length = None;
+    let mut wants_continue = false;
+    for (i, line) in lines.into_iter().enumerate() {
+        if i == 0 {
+            let mut parts = line.split(|&b| b == b' ');
+            let (Some(method), Some(target), Some(version), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err((BAD, "malformed request line"));
+            };
+            if method.is_empty()
+                || method.len() > 16
+                || !method.iter().all(u8::is_ascii_uppercase)
+                || !target.starts_with(b"/")
+                || target.contains(&b'\t')
+                || !(version == b"HTTP/1.1" || version == b"HTTP/1.0")
+            {
+                return Err((BAD, "malformed request line"));
+            }
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err((BAD, "malformed header line"));
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_token_byte(b)) {
+            // Also a folded line (leading space) and a space before the colon.
+            return Err((BAD, "malformed header name"));
+        }
+        let value = trim_ows(&line[colon + 1..]);
+        if let Some(idx) = SINGLE_HEADERS
+            .iter()
+            .position(|h| name.eq_ignore_ascii_case(h.as_bytes()))
+        {
+            if seen[idx] {
+                return Err((BAD, "a header that must appear once appears twice"));
+            }
+            seen[idx] = true;
+        }
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            return Err((
+                "501 Not Implemented",
+                "Transfer-Encoding is not supported; send Content-Length",
+            ));
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            let Some(n) = parse_content_length(value) else {
+                return Err((BAD, "invalid Content-Length header"));
+            };
+            content_length = Some(n);
+        } else if name.eq_ignore_ascii_case(b"expect")
+            && value.eq_ignore_ascii_case(b"100-continue")
+        {
+            wants_continue = true;
+        }
+    }
+    Ok(RequestHead {
+        content_length: content_length.unwrap_or(0),
+        wants_continue,
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HttpReadOutcome {
     Empty,
@@ -562,16 +729,29 @@ pub(crate) enum HttpReadOutcome {
     Reject(&'static str, &'static str),
 }
 
-/// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body across split TCP
-/// segments, including `Expect: 100-continue` clients such as `curl` and `.NET HttpClient`),
-/// strictly rejecting `Transfer-Encoding`, invalid/conflicting `Content-Length`, and oversized
-/// or truncated payloads.
+/// Reads one complete HTTP/1.1 request (the head, then the whole `Content-Length` body across
+/// split TCP segments, including `Expect: 100-continue` clients such as `curl` and `.NET
+/// HttpClient`) of at most `max_bytes`, within [`HEADER_DEADLINE`] and [`REQUEST_DEADLINE`].
+///
+/// The head is checked by [`parse_request_head`]. Bytes after the body are discarded.
 pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> HttpReadOutcome {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    read_http_request_within(stream, max_bytes, HEADER_DEADLINE, REQUEST_DEADLINE)
+}
+
+/// [`read_http_request`] with its two deadlines given. Both run from the call, however the bytes
+/// are spaced: a client that sends one byte at a time gets no extra time for it.
+pub(crate) fn read_http_request_within(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    header_within: Duration,
+    request_within: Duration,
+) -> HttpReadOutcome {
+    let start = std::time::Instant::now();
+    let head_cap = MAX_HEAD_BYTES.min(max_bytes);
     let mut raw = Vec::with_capacity(2_048);
     let mut chunk = [0u8; 4_096];
     let mut expected_total: Option<usize> = None;
-    let mut sent_continue = false;
+    let mut timed_out = false;
 
     loop {
         if let Some(total) = expected_total
@@ -580,107 +760,91 @@ pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> Htt
             raw.truncate(total);
             break;
         }
-        let now = std::time::Instant::now();
-        if now >= deadline {
+        let within = if expected_total.is_none() {
+            header_within
+        } else {
+            request_within
+        };
+        let left = within.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            timed_out = true;
             break;
         }
-        let _ = stream.set_read_timeout(Some(
-            deadline
-                .saturating_duration_since(now)
-                .max(std::time::Duration::from_millis(20)),
-        ));
+        let _ = stream.set_read_timeout(Some(left));
         let prev_len = raw.len();
         let n = match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                timed_out = true;
+                break;
+            }
             Err(_) => break,
         };
-        let room = max_bytes.saturating_sub(prev_len);
-        raw.extend_from_slice(&chunk[..n.min(room)]);
+        raw.extend_from_slice(&chunk[..n]);
+        if expected_total.is_some() {
+            continue;
+        }
 
-        if expected_total.is_none() {
-            let scan_from = prev_len.saturating_sub(3);
-            if let Some(rel_end) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
-                let hdr_end = scan_from + rel_end;
-                let body_start = hdr_end + 4;
-                let head_bytes = &raw[..hdr_end];
-                let mut seen_content_len: Option<usize> = None;
-                let mut wants_continue = false;
-                for line in head_bytes.split(|&b| b == b'\n').skip(1) {
-                    if let Some(colon) = line.iter().position(|&b| b == b':') {
-                        let k = trim_ascii_bytes(&line[..colon]);
-                        let v = trim_ascii_bytes(&line[colon + 1..]);
-                        if k.eq_ignore_ascii_case(b"transfer-encoding") {
-                            return HttpReadOutcome::Reject(
-                                "501 Not Implemented",
-                                "Transfer-Encoding is not supported; send Content-Length",
-                            );
-                        } else if k.eq_ignore_ascii_case(b"content-length") {
-                            let Some(parsed_len) = parse_usize_ascii(v) else {
-                                return HttpReadOutcome::Reject(
-                                    "400 Bad Request",
-                                    "invalid Content-Length header",
-                                );
-                            };
-                            if let Some(prev) = seen_content_len
-                                && prev != parsed_len
-                            {
-                                return HttpReadOutcome::Reject(
-                                    "400 Bad Request",
-                                    "conflicting duplicate Content-Length headers",
-                                );
-                            }
-                            seen_content_len = Some(parsed_len);
-                        } else if k.eq_ignore_ascii_case(b"expect")
-                            && v.eq_ignore_ascii_case(b"100-continue")
-                        {
-                            wants_continue = true;
-                        }
-                    }
-                }
-                let content_len = seen_content_len.unwrap_or(0);
-                let Some(target_total) = body_start.checked_add(content_len) else {
-                    return HttpReadOutcome::Reject(
-                        "413 Payload Too Large",
-                        "Content-Length overflow",
-                    );
-                };
-                if target_total > max_bytes {
-                    return HttpReadOutcome::Reject(
-                        "413 Payload Too Large",
-                        "request exceeds gateway size limit",
-                    );
-                }
-                if target_total > raw.len() {
-                    raw.reserve(target_total - raw.len());
-                }
-                if wants_continue && !sent_continue && raw.len() < target_total {
-                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                    let _ = stream.flush();
-                    sent_continue = true;
-                }
-                expected_total = Some(target_total);
-                if raw.len() >= target_total {
-                    raw.truncate(target_total);
-                    break;
-                }
-            } else if prev_len + n > max_bytes || raw.len() >= max_bytes {
+        let scan_from = prev_len.saturating_sub(3);
+        let Some(rel_end) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") else {
+            if raw.len() > head_cap {
                 return HttpReadOutcome::Reject(
-                    "413 Payload Too Large",
+                    "431 Request Header Fields Too Large",
                     "HTTP headers exceed 16 KiB limit",
                 );
             }
+            continue;
+        };
+        let hdr_end = scan_from + rel_end;
+        if hdr_end > head_cap {
+            return HttpReadOutcome::Reject(
+                "431 Request Header Fields Too Large",
+                "HTTP headers exceed 16 KiB limit",
+            );
         }
+        let head = match parse_request_head(&raw[..hdr_end]) {
+            Ok(head) => head,
+            Err((status, why)) => return HttpReadOutcome::Reject(status, why),
+        };
+        let target_total = (hdr_end + 4).checked_add(head.content_length);
+        let Some(target_total) = target_total.filter(|&t| t <= max_bytes) else {
+            return HttpReadOutcome::Reject(
+                "413 Payload Too Large",
+                "request exceeds gateway size limit",
+            );
+        };
+        if target_total > raw.len() {
+            raw.reserve(target_total - raw.len());
+            if head.wants_continue {
+                let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = stream.flush();
+            }
+        }
+        expected_total = Some(target_total);
     }
 
     if raw.is_empty() {
         return HttpReadOutcome::Empty;
     }
-    let Some(total) = expected_total else {
-        return HttpReadOutcome::Reject("400 Bad Request", "incomplete HTTP headers");
-    };
-    if raw.len() < total {
-        return HttpReadOutcome::Reject("400 Bad Request", "incomplete HTTP request body");
+    let complete = expected_total.is_some_and(|total| raw.len() >= total);
+    if !complete {
+        return match (timed_out, expected_total) {
+            (true, _) => {
+                HttpReadOutcome::Reject("408 Request Timeout", "the request did not arrive in time")
+            }
+            (false, None) => HttpReadOutcome::Reject("400 Bad Request", "incomplete HTTP headers"),
+            (false, Some(_)) => {
+                HttpReadOutcome::Reject("400 Bad Request", "incomplete HTTP request body")
+            }
+        };
     }
     HttpReadOutcome::Request(match String::from_utf8(raw) {
         Ok(s) => s,
@@ -762,5 +926,246 @@ mod tests {
             probe("POST /rpc HTTP/1.1\r\nContent-Length: 50\r\n\r\ntruncated"),
             HttpReadOutcome::Reject("400 Bad Request", _)
         ));
+        // A head that never ends is cut off at the head limit, not read forever.
+        assert!(matches!(
+            probe(&format!(
+                "GET / HTTP/1.1\r\nX-Pad: {}\r\n",
+                "a".repeat(MAX_HEAD_BYTES)
+            )),
+            HttpReadOutcome::Reject("431 Request Header Fields Too Large", _)
+        ));
+    }
+
+    fn head(text: &str) -> Result<RequestHead, Rejection> {
+        parse_request_head(text.as_bytes())
+    }
+
+    #[test]
+    fn a_plain_request_head_is_read_whatever_the_case_of_its_header_names() {
+        for name in [
+            "Content-Length",
+            "content-length",
+            "CONTENT-LENGTH",
+            "cOnTeNt-LeNgTh",
+        ] {
+            assert_eq!(
+                head(&format!("POST /rpc HTTP/1.1\r\nHost: a\r\n{name}: 12")),
+                Ok(RequestHead {
+                    content_length: 12,
+                    wants_continue: false
+                }),
+                "{name}"
+            );
+        }
+        // Optional space or tab around the value, and none at all.
+        for value in [":7", ": 7", ":\t7\t", ":   7  "] {
+            assert_eq!(
+                head(&format!("POST /rpc HTTP/1.0\r\nContent-Length{value}"))
+                    .map(|h| h.content_length),
+                Ok(7),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            head("GET /api/state?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nEXPECT: 100-Continue"),
+            Ok(RequestHead {
+                content_length: 0,
+                wants_continue: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_request_head_two_readers_could_understand_differently_is_refused() {
+        let refused = |text: &str, status: &str| match head(text) {
+            Err((s, _)) => assert_eq!(s, status, "{text:?}"),
+            Ok(h) => panic!("{text:?} was accepted as {h:?}"),
+        };
+        for content_length in [
+            "Content-Length: +5",
+            "Content-Length: -5",
+            "Content-Length: 5, 5",
+            "Content-Length: 5 5",
+            "Content-Length: 0x5",
+            "Content-Length: 5.0",
+            "Content-Length: ",
+            "Content-Length: 5\x0c",
+            // More than a usize holds.
+            "Content-Length: 99999999999999999999999999",
+            // Twice, even with the same value.
+            "Content-Length: 5\r\nContent-Length: 5",
+            "Content-Length: 5\r\ncontent-length: 6",
+            // A space before the colon, which some readers take as a different header.
+            "Content-Length : 5",
+        ] {
+            refused(
+                &format!("POST /rpc HTTP/1.1\r\n{content_length}"),
+                "400 Bad Request",
+            );
+        }
+        // Any Transfer-Encoding, in any case, with or without a Content-Length.
+        for te in [
+            "Transfer-Encoding: chunked",
+            "transfer-encoding: identity",
+            "TRANSFER-ENCODING: gzip, chunked",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked",
+        ] {
+            refused(
+                &format!("POST /rpc HTTP/1.1\r\n{te}"),
+                "501 Not Implemented",
+            );
+        }
+        for bad in [
+            // The headers the access checks read, given twice.
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: evil.example",
+            "GET / HTTP/1.1\r\nHost: a\r\nhOsT: a",
+            "GET / HTTP/1.1\r\nOrigin: http://a\r\nOrigin: http://b",
+            "GET / HTTP/1.1\r\nSec-Fetch-Site: none\r\nsec-fetch-site: cross-site",
+            "POST / HTTP/1.1\r\nX-XCR-CSRF: a\r\nX-Xcr-Csrf: b",
+            "POST / HTTP/1.1\r\nX-XCR-Token: a\r\nx-xcr-token: b",
+            // A folded header line, a line with no colon, an empty name.
+            "GET / HTTP/1.1\r\nX-A: 1\r\n Transfer-Encoding: chunked",
+            "GET / HTTP/1.1\r\nX-A: 1\r\n\tHost: a",
+            "GET / HTTP/1.1\r\nno colon here",
+            "GET / HTTP/1.1\r\n: empty",
+            "GET / HTTP/1.1\r\nHost : a",
+            // Line ends that are not CRLF.
+            "GET / HTTP/1.1\nHost: a",
+            "GET / HTTP/1.1\r\nHost: a\nContent-Length: 5",
+            "GET / HTTP/1.1\r\nHost: a\rContent-Length: 5",
+            // Bytes that are not printable ASCII.
+            "GET / HTTP/1.1\r\nHost: a\0b",
+            "GET / HTTP/1.1\r\nHost: caf\u{e9}",
+            // Request lines.
+            "",
+            "GET /",
+            "GET  / HTTP/1.1",
+            "GET / HTTP/1.1 extra",
+            "get / HTTP/1.1",
+            "GET http://evil.example/ HTTP/1.1",
+            "GET * HTTP/1.1",
+            "GET / HTTP/2.0",
+            "GET / HTTP/0.9",
+            "GET\t/\tHTTP/1.1",
+            " GET / HTTP/1.1",
+        ] {
+            refused(bad, "400 Bad Request");
+        }
+    }
+
+    /// A server that reads one request with the given deadlines, and a client connected to it.
+    fn read_with(
+        max_bytes: usize,
+        header_within: Duration,
+        request_within: Duration,
+    ) -> (TcpStream, thread::JoinHandle<(HttpReadOutcome, Duration)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let t = std::time::Instant::now();
+            let out = read_http_request_within(&mut s, max_bytes, header_within, request_within);
+            (out, t.elapsed())
+        });
+        (TcpStream::connect(addr).unwrap(), srv)
+    }
+
+    #[test]
+    fn bytes_after_the_request_are_never_read_as_another_request() {
+        let ms = Duration::from_millis;
+        let (mut cli, srv) = read_with(4_096, ms(2_000), ms(2_000));
+        let first = "POST /api/receipt HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody";
+        cli.write_all(
+            format!("{first}GET /api/backup HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            srv.join().unwrap().0,
+            HttpReadOutcome::Request(first.to_owned())
+        );
+
+        // The same for a request with no body at all.
+        let (mut cli, srv) = read_with(4_096, ms(2_000), ms(2_000));
+        let first = "GET /api/qr.svg HTTP/1.1\r\nHost: a\r\n\r\n";
+        cli.write_all(format!("{first}POST /api/pay HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
+        assert_eq!(
+            srv.join().unwrap().0,
+            HttpReadOutcome::Request(first.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_slow_request_is_cut_off_at_its_deadline_however_its_bytes_are_spaced() {
+        let ms = Duration::from_millis;
+
+        // Connected, then silent: nothing to answer.
+        let (cli, srv) = read_with(4_096, ms(150), ms(300));
+        let (out, took) = srv.join().unwrap();
+        assert_eq!(out, HttpReadOutcome::Empty);
+        assert!(took < ms(1_500), "{took:?}");
+        drop(cli);
+
+        // A head sent one byte at a time: each byte arrives well within any per-read timeout,
+        // and the head as a whole still has to be there by its deadline.
+        let (mut cli, srv) = read_with(4_096, ms(200), ms(5_000));
+        let trickle = thread::spawn(move || {
+            for b in b"GET / HTTP/1.1\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                if cli.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(ms(20));
+            }
+        });
+        let (out, took) = srv.join().unwrap();
+        assert!(
+            matches!(out, HttpReadOutcome::Reject("408 Request Timeout", _)),
+            "{out:?}"
+        );
+        assert!(took < ms(1_500), "{took:?}");
+        trickle.join().unwrap();
+
+        // A full head, then a body that stops short.
+        let (mut cli, srv) = read_with(4_096, ms(1_000), ms(250));
+        cli.write_all(b"POST /rpc HTTP/1.1\r\nContent-Length: 100\r\n\r\npartial")
+            .unwrap();
+        let (out, took) = srv.join().unwrap();
+        assert!(
+            matches!(out, HttpReadOutcome::Reject("408 Request Timeout", _)),
+            "{out:?}"
+        );
+        assert!(took < ms(1_500), "{took:?}");
+        drop(cli);
+    }
+
+    #[test]
+    fn a_response_nobody_reads_is_given_up_on_at_its_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Connects and never reads.
+        let cli = TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        let big = vec![b'x'; 64 * 1024 * 1024];
+        let t = std::time::Instant::now();
+        let err = write_all_within(&mut srv, &big, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t.elapsed() < Duration::from_millis(2_000),
+            "{:?}",
+            t.elapsed()
+        );
+        drop(cli);
+
+        // One that is read arrives whole.
+        let mut cli = TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            cli.read_to_end(&mut got).unwrap();
+            got.len()
+        });
+        write_all_within(&mut srv, &big[..4 * 1024 * 1024], Duration::from_secs(20)).unwrap();
+        drop(srv);
+        assert_eq!(reader.join().unwrap(), 4 * 1024 * 1024);
     }
 }

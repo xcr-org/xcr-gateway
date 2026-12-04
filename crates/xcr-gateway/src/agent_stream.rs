@@ -1792,7 +1792,6 @@ pub(crate) fn serve_stream(
         unit: res.terms.unit,
         eof: false,
     };
-    let _ = client.set_write_timeout(Some(UPSTREAM_TIMEOUT));
     let mut out = match ChunkedResponse::begin(client, "200 OK", &content_type, &headers) {
         Ok(o) => o,
         Err(_) => {
