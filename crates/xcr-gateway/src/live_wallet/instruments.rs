@@ -17,6 +17,53 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
 
+/// How long the gateway's own XCR stays locked in a swap it starts (`POST /api/htlc/lock`).
+///
+/// The gateway makes the secret, so its owner is the one side that could take both legs: let
+/// their own lock run out, take the XCR back, and still claim the other side's asset with the
+/// secret. Only the order of the two deadlines prevents that. The other side's lock must run
+/// out *first*, and by enough for them to see the secret and claim the XCR afterwards. So the
+/// side that made the secret, which is refunded second, always has the longer lock.
+pub(super) const SWAP_OWN_LOCK_SECS: u64 = 4 * 3_600;
+/// How long the other side locks for (the offer's `timelock_secs`, which a wallet that takes
+/// the offer uses for its own lock).
+pub(super) const SWAP_TAKER_LOCK_SECS: u64 = 3_600;
+/// The least time the other side has to claim the XCR after the last moment the secret can be
+/// revealed (the end of their own lock).
+pub(super) const SWAP_CLAIM_MARGIN_SECS: u64 = 3_600;
+
+// A margin that does not fit inside the gateway's own lock would be no margin.
+const _: () = assert!(SWAP_TAKER_LOCK_SECS + SWAP_CLAIM_MARGIN_SECS < SWAP_OWN_LOCK_SECS);
+
+/// The deadlines of a swap the gateway starts at `now_unix`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SwapSchedule {
+    /// When the gateway's own XCR lock runs out and can be refunded.
+    pub own_lock_expiry_unix: u64,
+    /// How long the other side locks for, from the moment they take the offer.
+    pub taker_lock_secs: u64,
+    /// The last moment the offer may be taken. A lock made after it could outlast the gateway's
+    /// own, or leave less than the claim margin.
+    pub offer_expiry_unix: u64,
+}
+
+impl SwapSchedule {
+    pub(super) fn starting_at(now_unix: u64) -> Self {
+        let own_lock_expiry_unix = now_unix.saturating_add(SWAP_OWN_LOCK_SECS);
+        Self {
+            own_lock_expiry_unix,
+            taker_lock_secs: SWAP_TAKER_LOCK_SECS,
+            offer_expiry_unix: own_lock_expiry_unix
+                .saturating_sub(SWAP_TAKER_LOCK_SECS + SWAP_CLAIM_MARGIN_SECS),
+        }
+    }
+
+    /// The latest the other side's lock can run out, if they take the offer at the last moment.
+    pub(super) fn latest_taker_lock_expiry_unix(&self) -> u64 {
+        self.offer_expiry_unix.saturating_add(self.taker_lock_secs)
+    }
+}
+
 impl LiveWalletGateway {
     pub(super) fn resolve_pocket_target(&self, s: &str) -> Option<Address> {
         let t = s.trim();
@@ -60,7 +107,8 @@ impl LiveWalletGateway {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let exp = now.saturating_add(3_600);
+        let schedule = SwapSchedule::starting_at(now);
+        let exp = schedule.own_lock_expiry_unix;
         // Public salt must not reveal bytes of the HTLC preimage entropy.
         let salt = xcr_crypto::os_random_16();
         let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
@@ -79,8 +127,8 @@ impl LiveWalletGateway {
             asset,
             counter_amt,
             hashlock,
-            3_600,
-            exp,
+            schedule.taker_lock_secs,
+            schedule.offer_expiry_unix,
         ) {
             let _ = rpc_call(
                 self.node_addr,
@@ -107,10 +155,13 @@ impl LiveWalletGateway {
             LIVE_RPC_TIMEOUT,
         ) {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => format!(
-                r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}"}}"#,
+                r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{}}}"#,
                 escrow_id,
                 Hash32(preimage),
-                hashlock
+                hashlock,
+                exp,
+                schedule.taker_lock_secs,
+                schedule.latest_taker_lock_expiry_unix()
             ),
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
                 format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
@@ -334,4 +385,47 @@ impl LiveWalletGateway {
 
 pub(super) fn decode_hex32_gw(s: &str) -> Option<[u8; 32]> {
     hex_decode_array::<32>(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_side_that_made_the_secret_is_refunded_second_with_time_to_spare() {
+        for now in [0u64, 1_800_000_000, u64::MAX / 2] {
+            let s = SwapSchedule::starting_at(now);
+            // The gateway's lock outlasts the other side's, however late the offer is taken,
+            // by at least the time they need to claim once the secret is out.
+            assert!(s.offer_expiry_unix > now);
+            assert!(s.latest_taker_lock_expiry_unix() < s.own_lock_expiry_unix);
+            assert!(
+                s.own_lock_expiry_unix - s.latest_taker_lock_expiry_unix()
+                    >= SWAP_CLAIM_MARGIN_SECS
+            );
+            assert!(s.taker_lock_secs < SWAP_OWN_LOCK_SECS);
+            // The other side's lock is long enough for the EVM contract to accept it
+            // (`MIN_SWAP_DURATION` in swaps/CreditAtomicSwap.sol is 15 minutes).
+            assert!(s.taker_lock_secs >= 15 * 60);
+        }
+        // What used to be sent: both locks one hour, so the other side's could run out last.
+        assert_ne!(SWAP_OWN_LOCK_SECS, SWAP_TAKER_LOCK_SECS);
+    }
+
+    /// The contract's own notes must tell the same story as the code above.
+    #[test]
+    fn the_swap_contract_documents_the_same_order_of_deadlines() {
+        let sol = include_str!("../../../../swaps/CreditAtomicSwap.sol");
+        assert!(sol.contains("refunded second"), "the rule is stated");
+        assert!(sol.contains("MIN_SWAP_DURATION = 15 minutes"));
+        // Comment lines only use the NatSpec tags the compiler knows.
+        for line in sol.lines().filter(|l| l.trim_start().starts_with("///")) {
+            for word in line.split_whitespace().filter(|w| w.starts_with('@')) {
+                assert!(
+                    matches!(word, "@title" | "@notice" | "@dev" | "@param" | "@return"),
+                    "{word} in {line:?}"
+                );
+            }
+        }
+    }
 }

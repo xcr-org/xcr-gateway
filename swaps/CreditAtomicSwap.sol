@@ -43,6 +43,21 @@ pragma solidity ^0.8.24;
 /// 3. Taker claims `XCR` on Credit (`xcr-cli htlc-claim --preimage <S>`), exposing `<S>`.
 /// 4. Maker calls `claim(escrowId, S)` on this contract to sweep ETH/ERC-20! If abandoned, both
 ///    sides call `refund` after their respective `expiry` timestamps.
+///
+/// The rule behind the two expiries, whichever chain each leg is on: **the side that generated
+/// the preimage locks first and is refunded second.** Its lock must expire well after the other
+/// side's, because it alone can claim without waiting for anyone: if its own lock expired first
+/// (or at the same time) it could refund that lock and still claim the other leg with the
+/// preimage. The other side needs the gap between the two expiries to see the revealed
+/// preimage and claim; keep it at an hour or more, never a few blocks.
+///
+/// So when the preimage holder is the one locking `XCR` (the gateway's `POST /api/htlc/lock`
+/// locks its own `XCR` for 4 hours), a lock made here in answer must be the **shorter** one:
+/// check the `XCR` lock on Credit first, then lock here with an `expiry` at least an hour
+/// before the `XCR` lock expires (`now + 1 hour` against a fresh 4 hour lock). Before locking
+/// here in answer to any counterparty lock, check that lock's `expiry` yourself; this contract
+/// cannot see the other chain and enforces only `MIN_SWAP_DURATION` and `MAX_SWAP_DURATION`,
+/// which are bounds on a single lock, not a safe pair of expiries.
 contract CreditAtomicSwap {
     uint8 private constant STATUS_EMPTY = 0;
     uint8 private constant STATUS_OPEN = 1;
