@@ -3,6 +3,7 @@ name = "xcr-gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 repository.workspace = true
 description = "Zero-dependency HTTP/JSON-RPC Merchant POS, Live Web Wallet, and Block Explorer Snapshotter for Credits (XCR)."
 

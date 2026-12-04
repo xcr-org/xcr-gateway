@@ -204,6 +204,8 @@ The header may carry keys other than `t` and `v1`; ignore them. If the signature
 ```bash
 # Confirm there are no crates.io dependencies (must print nothing)
 grep "registry+" Cargo.lock
+# The same rule, plus advisories and licences, as CI checks it (deny.toml)
+cargo deny check advisories bans licenses sources
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

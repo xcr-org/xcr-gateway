@@ -9,6 +9,8 @@ version = "0.5.3"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-gateway"
+# Never published to crates.io; deny.toml relies on it for xcr-core's Git dependencies.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

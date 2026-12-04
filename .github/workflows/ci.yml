@@ -71,3 +71,19 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  # The gateway takes no third-party crates: only xcr-core's, from its Git release tags.
+  # cargo-deny (rules in deny.toml) fails the build if a crate comes from a registry or from a
+  # Git repository outside xcr-org, has a known advisory, or isn't under Apache-2.0. A job of its
+  # own, so a supply-chain change shows up as this job failing.
+  supply-chain:
+    name: Dependency audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+          arguments: --locked
