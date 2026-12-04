@@ -424,7 +424,7 @@
       const a = encodeURIComponent(document.getElementById('htlcAmt').value);
       const s = encodeURIComponent(document.getElementById('htlcAsset').value);
       const r = await apiPost(`/api/htlc/lock?amount=${a}&asset=${s}&counter=0.001`);
-      document.getElementById('chanBox').value = r.ok ? `HTLC=${r.escrow_id}\nPREIMAGE=${r.preimage}\nYour XCR is locked until ${new Date(r.expiry_unix * 1000).toLocaleString()}.\nThe other side's lock must run out by ${new Date(r.counter_lock_must_expire_by_unix * 1000).toLocaleString()} (${Math.round(r.counter_lock_secs / 60)} minutes from when they lock). Do not claim from a lock that runs out later than that.` : r.error;
+      document.getElementById('chanBox').value = r.ok ? `HTLC=${r.escrow_id}\nPREIMAGE=${r.preimage}\nYour XCR is locked until ${new Date(r.expiry_unix * 1000).toLocaleString()}.\nThe other side's lock must run out by ${new Date(r.counter_lock_must_expire_by_unix * 1000).toLocaleString()} (${Math.round(r.counter_lock_secs / 60)} minutes from when they lock). Do not claim from a lock that runs out later than that.\nBefore you claim (which reveals the secret), wait until their lock is final: on Ethereum, in a finalized block; on a rollup, in a block the rollup reports as finalized. Then claim at once, well before their lock runs out.` : r.error;
       await refresh();
     }
     async function openChan() {

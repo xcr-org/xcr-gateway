@@ -49,23 +49,97 @@ use xcr_types::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
 
-/// How long the gateway's own XCR stays locked in a swap it starts (`POST /api/htlc/lock`).
+/// The gateway makes the secret in a swap it starts (`POST /api/htlc/lock`), so its owner is
+/// the one side that could take both legs: let their own lock run out, take the XCR back, and
+/// still claim the other side's asset with the secret. Only the order of the two deadlines
+/// prevents that. The other side's lock must run out *first*, and by enough for them to see the
+/// secret and claim the XCR afterwards. So the side that made the secret, which is refunded
+/// second, always has the longer lock. The rule is written in xcr-core
+/// `docs/BITCOIN_ETHEREUM_XRP.md` (section 5.2) and in `swaps/CreditAtomicSwap.sol`.
 ///
-/// The gateway makes the secret, so its owner is the one side that could take both legs: let
-/// their own lock run out, take the XCR back, and still claim the other side's asset with the
-/// secret. Only the order of the two deadlines prevents that. The other side's lock must run
-/// out *first*, and by enough for them to see the secret and claim the XCR afterwards. So the
-/// side that made the secret, which is refunded second, always has the longer lock.
-pub(super) const SWAP_OWN_LOCK_SECS: u64 = 4 * 3_600;
-/// How long the other side locks for (the offer's `timelock_secs`, which a wallet that takes
-/// the offer uses for its own lock).
-pub(super) const SWAP_TAKER_LOCK_SECS: u64 = 3_600;
+/// How long the offer may be taken, from the moment the gateway locks its XCR.
+pub(super) const SWAP_OFFER_WINDOW_SECS: u64 = 2 * 3_600;
 /// The least time the other side has to claim the XCR after the last moment the secret can be
-/// revealed (the end of their own lock).
+/// revealed on their chain (the end of their own lock), before any rollup window is added.
 pub(super) const SWAP_CLAIM_MARGIN_SECS: u64 = 3_600;
+/// How long the other side locks for on Bitcoin, Lightning or Litecoin.
+pub(super) const SWAP_TAKER_LOCK_SECS: u64 = 3_600;
+/// How long the other side locks for on an EVM chain: long enough for the gateway's owner to
+/// wait until that lock is finalized before claiming it (which reveals the secret), and still
+/// claim in good time.
+pub(super) const SWAP_TAKER_LOCK_EVM_SECS: u64 = 2 * 3_600;
+/// Arbitrum One: a transaction can be forced in through Ethereum up to 24 hours after it was
+/// sent, carrying the time it was sent (the force-inclusion delay, 7,200 Ethereum blocks).
+pub(super) const ARBITRUM_ONE_WINDOW_SECS: u64 = 24 * 3_600;
+/// OP Stack chains (Optimism, Base): the sequencing window, 3,600 Ethereum blocks. Up to 12
+/// hours of the chain's history can be filled in after the fact.
+pub(super) const OP_STACK_WINDOW_SECS: u64 = 12 * 3_600;
 
-// A margin that does not fit inside the gateway's own lock would be no margin.
-const _: () = assert!(SWAP_TAKER_LOCK_SECS + SWAP_CLAIM_MARGIN_SECS < SWAP_OWN_LOCK_SECS);
+/// Where the other side of a swap locks its asset, as far as the deadlines care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CounterChain {
+    /// Bitcoin, Lightning or Litecoin.
+    Utxo,
+    /// Ethereum itself (`ETH`, or a token code ending `-ERC20`).
+    Ethereum,
+    /// Optimism or Base (`-OP`, `-OPTIMISM`, `-BASE`).
+    OpStack,
+    /// Arbitrum One (`-ARB`, `-ARBITRUM`).
+    Arbitrum,
+    /// Anything else. Treated like the slowest rollup we know of.
+    Unknown,
+}
+
+impl CounterChain {
+    /// Reads the chain from an asset code such as `BTC-LN`, `ETH`, `USDT-ERC20` or `USDC-BASE`.
+    pub(super) fn of_asset(asset: &str) -> Self {
+        let code = asset.trim().to_ascii_uppercase();
+        let parts: Vec<&str> = code
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let any = |names: &[&str]| parts.iter().any(|p| names.contains(p));
+        if parts.is_empty() {
+            Self::Unknown
+        } else if any(&["ARB", "ARB1", "ARBITRUM"]) {
+            Self::Arbitrum
+        } else if any(&["OP", "OPTIMISM", "BASE"]) {
+            Self::OpStack
+        } else if code == "ETH" || any(&["ERC20", "ETHEREUM"]) {
+            Self::Ethereum
+        } else if parts
+            .iter()
+            .all(|p| ["BTC", "LN", "LTC", "BITCOIN", "LIGHTNING"].contains(p))
+        {
+            Self::Utxo
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// How long after the time its blocks carry the chain can still add a transaction to its
+    /// history (and so reveal a secret).
+    pub(super) fn late_inclusion_secs(self) -> u64 {
+        match self {
+            Self::Utxo | Self::Ethereum => 0,
+            Self::OpStack => OP_STACK_WINDOW_SECS,
+            Self::Arbitrum | Self::Unknown => ARBITRUM_ONE_WINDOW_SECS,
+        }
+    }
+
+    pub(super) fn taker_lock_secs(self) -> u64 {
+        match self {
+            Self::Utxo => SWAP_TAKER_LOCK_SECS,
+            _ => SWAP_TAKER_LOCK_EVM_SECS,
+        }
+    }
+
+    /// The gap between the two deadlines: the claim margin plus the chain's late-inclusion
+    /// window.
+    pub(super) fn claim_margin_secs(self) -> u64 {
+        SWAP_CLAIM_MARGIN_SECS + self.late_inclusion_secs()
+    }
+}
 
 /// The deadlines of a swap the gateway starts at `now_unix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,16 +151,22 @@ pub(super) struct SwapSchedule {
     /// The last moment the offer may be taken. A lock made after it could outlast the gateway's
     /// own, or leave less than the claim margin.
     pub offer_expiry_unix: u64,
+    /// The gap the schedule keeps between the two deadlines.
+    pub claim_margin_secs: u64,
 }
 
 impl SwapSchedule {
-    pub(super) fn starting_at(now_unix: u64) -> Self {
-        let own_lock_expiry_unix = now_unix.saturating_add(SWAP_OWN_LOCK_SECS);
+    pub(super) fn starting_at(now_unix: u64, counter: CounterChain) -> Self {
+        let taker_lock_secs = counter.taker_lock_secs();
+        let claim_margin_secs = counter.claim_margin_secs();
+        let offer_expiry_unix = now_unix.saturating_add(SWAP_OFFER_WINDOW_SECS);
         Self {
-            own_lock_expiry_unix,
-            taker_lock_secs: SWAP_TAKER_LOCK_SECS,
-            offer_expiry_unix: own_lock_expiry_unix
-                .saturating_sub(SWAP_TAKER_LOCK_SECS + SWAP_CLAIM_MARGIN_SECS),
+            own_lock_expiry_unix: offer_expiry_unix
+                .saturating_add(taker_lock_secs)
+                .saturating_add(claim_margin_secs),
+            taker_lock_secs,
+            offer_expiry_unix,
+            claim_margin_secs,
         }
     }
 
@@ -139,7 +219,7 @@ impl LiveWalletGateway {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let schedule = SwapSchedule::starting_at(now);
+        let schedule = SwapSchedule::starting_at(now, CounterChain::of_asset(asset));
         let exp = schedule.own_lock_expiry_unix;
         // Public salt must not reveal bytes of the HTLC preimage entropy.
         let salt = xcr_crypto::os_random_16();
@@ -187,13 +267,14 @@ impl LiveWalletGateway {
             LIVE_RPC_TIMEOUT,
         ) {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => format!(
-                r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{}}}"#,
+                r#"{{"ok":true,"escrow_id":"{}","preimage":"{}","hashlock":"{}","expiry_unix":{},"counter_lock_secs":{},"counter_lock_must_expire_by_unix":{},"claim_margin_secs":{}}}"#,
                 escrow_id,
                 Hash32(preimage),
                 hashlock,
                 exp,
                 schedule.taker_lock_secs,
-                schedule.latest_taker_lock_expiry_unix()
+                schedule.latest_taker_lock_expiry_unix(),
+                schedule.claim_margin_secs
             ),
             Ok(NodeRpcResponse::ContractReceipt { message, .. }) => {
                 format!(r#"{{"ok":false,"error":"{}"}}"#, json_escape(&message))
@@ -423,25 +504,67 @@ pub(super) fn decode_hex32_gw(s: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
+    const ALL: [CounterChain; 5] = [
+        CounterChain::Utxo,
+        CounterChain::Ethereum,
+        CounterChain::OpStack,
+        CounterChain::Arbitrum,
+        CounterChain::Unknown,
+    ];
+
     #[test]
     fn the_side_that_made_the_secret_is_refunded_second_with_time_to_spare() {
-        for now in [0u64, 1_800_000_000, u64::MAX / 2] {
-            let s = SwapSchedule::starting_at(now);
-            // The gateway's lock outlasts the other side's, however late the offer is taken,
-            // by at least the time they need to claim once the secret is out.
-            assert!(s.offer_expiry_unix > now);
-            assert!(s.latest_taker_lock_expiry_unix() < s.own_lock_expiry_unix);
-            assert!(
-                s.own_lock_expiry_unix - s.latest_taker_lock_expiry_unix()
-                    >= SWAP_CLAIM_MARGIN_SECS
-            );
-            assert!(s.taker_lock_secs < SWAP_OWN_LOCK_SECS);
-            // The other side's lock is long enough for the EVM contract to accept it
-            // (`MIN_SWAP_DURATION` in swaps/CreditAtomicSwap.sol is 15 minutes).
-            assert!(s.taker_lock_secs >= 15 * 60);
+        for counter in ALL {
+            for now in [0u64, 1_800_000_000, u64::MAX / 2] {
+                let s = SwapSchedule::starting_at(now, counter);
+                // The gateway's lock outlasts the other side's, however late the offer is
+                // taken, by at least the time they need to claim once the secret is out plus
+                // the time their chain can take to show it.
+                assert!(s.offer_expiry_unix > now);
+                assert!(s.latest_taker_lock_expiry_unix() < s.own_lock_expiry_unix);
+                assert_eq!(
+                    s.own_lock_expiry_unix - s.latest_taker_lock_expiry_unix(),
+                    SWAP_CLAIM_MARGIN_SECS + counter.late_inclusion_secs()
+                );
+                assert!(s.taker_lock_secs < s.own_lock_expiry_unix - now);
+                // The other side's lock is long enough for the EVM contract to accept it
+                // (`MIN_SWAP_DURATION` in swaps/CreditAtomicSwap.sol is 15 minutes).
+                assert!(s.taker_lock_secs >= 15 * 60);
+            }
         }
-        // What used to be sent: both locks one hour, so the other side's could run out last.
-        assert_ne!(SWAP_OWN_LOCK_SECS, SWAP_TAKER_LOCK_SECS);
+        // Bitcoin and Lightning keep the deadlines they had: 4 hours and 1 hour.
+        let btc = SwapSchedule::starting_at(0, CounterChain::of_asset("BTC-LN"));
+        assert_eq!(
+            (btc.own_lock_expiry_unix, btc.taker_lock_secs),
+            (4 * 3_600, 3_600)
+        );
+    }
+
+    /// A rollup's sequencer can be down, and a claim (and so the secret) can then reach its
+    /// history up to a day after the time its block carries. The other side still has an hour
+    /// after that.
+    #[test]
+    fn rollup_swaps_leave_room_for_the_sequencing_window() {
+        let gap = |asset: &str| {
+            SwapSchedule::starting_at(0, CounterChain::of_asset(asset)).claim_margin_secs
+        };
+        assert_eq!(gap("BTC-LN"), 3_600);
+        assert_eq!(gap("LN-BTC"), 3_600);
+        assert_eq!(gap("BTC"), 3_600);
+        assert_eq!(gap("ETH"), 3_600);
+        assert_eq!(gap("usdt-erc20"), 3_600);
+        assert_eq!(gap("USDC-BASE"), 13 * 3_600);
+        assert_eq!(gap("ETH-OP"), 13 * 3_600);
+        assert_eq!(gap("USDC-ARB"), 25 * 3_600);
+        assert_eq!(gap("USDC-ARBITRUM"), 25 * 3_600);
+        // A chain we cannot name gets the longest window we know of, not the shortest.
+        assert_eq!(gap("USDC"), 25 * 3_600);
+        assert_eq!(gap("WBTC-POLYGON"), 25 * 3_600);
+        assert_eq!(gap(""), 25 * 3_600);
+        assert_eq!(gap("BTC-ARB"), 25 * 3_600);
+        // An Arbitrum swap: the XCR stays locked 2 h (offer) + 2 h (their lock) + 25 h.
+        let arb = SwapSchedule::starting_at(0, CounterChain::Arbitrum);
+        assert_eq!(arb.own_lock_expiry_unix, 29 * 3_600);
     }
 
     /// The contract's own notes must tell the same story as the code above.
@@ -450,6 +573,13 @@ mod tests {
         let sol = include_str!("../../../../swaps/CreditAtomicSwap.sol");
         assert!(sol.contains("refunded second"), "the rule is stated");
         assert!(sol.contains("MIN_SWAP_DURATION = 15 minutes"));
+        // The windows quoted there are the ones used above.
+        assert!(sol.contains("up to 24 hours on Arbitrum One"));
+        assert!(sol.contains("up to 12 hours of its history late"));
+        assert!(sol.contains("13 hours on Optimism or Base, 25 hours on Arbitrum One"));
+        // solc refuses a second `SPDX-License-Identifier:`, so the banner spells it without
+        // the colon and the one machine-readable line follows it.
+        assert_eq!(sol.matches("SPDX-License-Identifier:").count(), 1);
         // Comment lines only use the NatSpec tags the compiler knows.
         for line in sol.lines().filter(|l| l.trim_start().starts_with("///")) {
             for word in line.split_whitespace().filter(|w| w.starts_with('@')) {
