@@ -76,7 +76,7 @@ xcr-gateway --explorer --http 127.0.0.1:8080
 | `--node IP:PORT` | The node to use. Without it, the gateway uses the list of nodes saved beside the wallet. |
 | `--wallet PATH` | The wallet file. The default is `./credit.wallet`. |
 | `--password PASS` | The wallet file's passphrase, if it is encrypted. |
-| `--webhook URL` | Send a signed `POST` when a payment settles, to an `https://` URL (sent with the system's `curl`, TLS 1.2 or later) or an `http://` one. Requires the shop's secret. See [Checkout for merchants](#checkout-for-merchants). |
+| `--webhook URL` | Send a signed `POST` when a payment settles, to an `https://` URL (sent with the system's `curl`, TLS 1.2 or later, certificates checked). `http://` is accepted only for this computer (`localhost`, `127.0.0.1` or `[::1]`). Failed deliveries are retried for up to 3 days. Requires the shop's secret. See [Checkout for merchants](#checkout-for-merchants). |
 | `--webhook-secret SECRET` | The shop's secret, at least 16 characters: it signs webhooks and checks the checkout intents the shop's server signs. The `XCR_WEBHOOK_SECRET` environment variable does the same and keeps the secret out of the process list. Without a secret the public checkout opens no invoices. |
 | `--stream SPEC` | Sell a metered stream. Repeat the option for each stream. Example: `--stream v1/chat,unit=sse-event,price_pico=250000,interval=20,credit=40,max_units=100000,upstream=http://127.0.0.1:9000/v1/chat`. Requires the live wallet (`--testnet`, `--mainnet`, `--node` or `--wallet`). |
 | `--open` | Open the wallet page in your browser, signed in with the operator token. Requires `--wallet-http`. With `--explorer`, it opens the explorer page. |
@@ -127,20 +127,61 @@ The button passes the intent to `GET /api/invoice-uri?invoice=…&amount_bits=�
  "bits":4950000,"one_time_address":"…","memo":"ORDER-1042: Indie Game Key"}
 ```
 
-`received_bits` is everything received for the invoice so far, this payment included. `expected_bits` and `paid` are `null` when the gateway holds no intent for the invoice (for example after a restart): compare the amount with your order yourself. Use `id` to ignore a delivery you have already handled.
+`id` is the event's unique id and always comes first. `received_bits` is everything received for the invoice so far, this payment included. `expected_bits` and `paid` are `null` when the gateway holds no intent for the invoice (for example after a restart): compare the amount with your order yourself.
 
-The header `X-XCR-Signature: t=<unix seconds>,v1=<hex>` signs it with standard HMAC-SHA256 (RFC 2104) over `"{t}.{raw body}"`. Check it on the raw body, before parsing the JSON, and refuse a timestamp more than 5 minutes from your clock, which stops a captured delivery from being replayed:
+The header `X-XCR-Signature: t=<unix seconds>,v1=<hex>` signs it with standard HMAC-SHA256 (RFC 2104) over `"{t}.{raw body}"`, so the signature covers the time of sending, the event id and the whole body. Your endpoint must do three things, in this order:
+
+1. **Check the signature** on the raw body, before parsing the JSON. Answer `400` if it fails.
+2. **Refuse an old timestamp**: more than 5 minutes from your clock. A copy of a delivery replayed later fails here.
+3. **Handle each `id` once.** If you have already handled this `id`, answer `200` and do nothing. Otherwise record the order as paid and the `id` as handled together (for example in one database transaction, with a unique index on the event id), then answer `200`. A copy replayed within the 5 minutes, and a retry, both repeat an `id` you have handled.
+
+If handling fails, answer `500` (or anything but `2xx`) and do not record the `id`. The gateway keeps each event in a queue on disk and sends it again, with the same body and `id` and a new signature, after 30 seconds, 2 minutes, 8 minutes, 32 minutes, about 2 hours and then every 6 hours, for up to 3 days. Redirects are not followed. While your endpoint cannot be reached at all, the whole queue waits on the same schedule. A restart of the gateway keeps the queue: it is sealed with a key derived from the webhook secret, so after you change the secret, undelivered events from before the change are set aside, not sent.
 
 ```python
+import hmac, hashlib, json, time
+
 def verify(secret, raw_body, header, tolerance=300):
-    parts = dict(p.split("=", 1) for p in header.split(","))   # several v1= are allowed while a secret changes
-    t = int(parts["t"])
+    """Returns the event (a dict) if the signature and timestamp are good, else None."""
+    pairs = [p.split("=", 1) for p in header.split(",") if "=" in p]
+    ts = [v for k, v in pairs if k == "t"]
+    sigs = [v for k, v in pairs if k == "v1"]          # several v1= while a secret changes
+    if len(ts) != 1 or not ts[0].isdigit() or not sigs:
+        return None
+    t = int(ts[0])
     want = hmac.new(secret.encode(), f"{t}.".encode() + raw_body, hashlib.sha256).hexdigest()
-    sigs = [v for k, v in (p.split("=", 1) for p in header.split(",")) if k == "v1"]
-    return any(hmac.compare_digest(want, s) for s in sigs) and abs(time.time() - t) <= tolerance
+    if not any(hmac.compare_digest(want, s) for s in sigs) or abs(time.time() - t) > tolerance:
+        return None
+    return json.loads(raw_body)
+
+event = verify(SECRET, request.body, request.headers["X-XCR-Signature"])
+if event is None:
+    return 400
+with db.transaction():
+    if db.insert_if_absent("webhook_events", event["id"]):   # unique index on id
+        mark_paid(event["invoice"], event["received_bits"], event["paid"])
+return 200
 ```
 
-In Rust, `xcr_gateway::webhook::verify_webhook_signature(secret, body, header, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)`.
+```js
+// Node.js
+const crypto = require("crypto");
+function verify(secret, rawBody /* Buffer */, header, tolerance = 300) {
+  const pairs = header.split(",").map(p => p.split("=", 2));
+  const ts = pairs.filter(([k]) => k === "t").map(([, v]) => v);
+  const sigs = pairs.filter(([k]) => k === "v1").map(([, v]) => Buffer.from(v, "hex"));
+  if (ts.length !== 1 || !/^[0-9]+$/.test(ts[0]) || sigs.length === 0) return null;
+  const want = crypto.createHmac("sha256", secret).update(`${ts[0]}.`).update(rawBody).digest();
+  const ok = sigs.some(s => s.length === want.length && crypto.timingSafeEqual(s, want));
+  if (!ok || Math.abs(Date.now() / 1000 - Number(ts[0])) > tolerance) return null;
+  return JSON.parse(rawBody);  // then handle event.id once, as above
+}
+```
+
+In Rust, `xcr_gateway::webhook::verify_webhook(secret, body, header, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)` returns the timestamp and `event_id`, and `ProcessedWebhooks` remembers handled ids (keep them in your database too, or `save` them, so a restart forgets nothing).
+
+The header may carry keys other than `t` and `v1`; ignore them. If the signature scheme ever changes, the new one will be sent beside `v1` for a transition period, so a receiver that checks `v1` keeps working until it moves.
+
+**Upgrading from 0.5.3 or earlier.** Earlier gateways sent `X-XCR-Signature: sha256=<hex>` with no timestamp, which a receiver could not protect against replays, and accepted `http://` webhook URLs anywhere. That scheme is not sent any more: change your receiver to the checks above, and give the gateway an `https://` URL (or one on the same computer). A gateway started with a plain `http://` URL to another computer stops with a message saying so.
 
 **Checkout status and receipts.** `/api/checkout-status` answers from memory: the gateway reads the wallet's history and receipt book once, when the wallet is unlocked, and keeps the figures up to date as payments and receipts arrive, so a poll reads no file and answers the same whether the wallet is locked or not. It says `"receipt":true`, `"receipt_id"` and `"refundable"` once the customer's receipt is in; travel-rule details are only in the shop's receipt book (`/api/receipts`, wallet listener). `POST /api/receipt` answers `{"accepted":true,"queued":true}` to every well-formed `xcrreceipt1_…` code, locked or not: the gateway opens queued receipts in the background while the wallet is unlocked (retrying ones whose payment is not final yet), and keeps them until the next unlock while it is locked. A receipt that turns out not to be for a payment to the shop is dropped without a word to the sender.
 
@@ -151,6 +192,7 @@ In Rust, `xcr_gateway::webhook::verify_webhook_signature(secret, body, header, n
 - **CORS:** `Access-Control-Allow-Origin: *` is sent only on the public listener's customer checkout endpoints. The stream, relay and covered-fee endpoints are for programs and carry no CORS header.
 - **Using the wallet from another machine:** tunnel to the wallet listener, for example `ssh -L 8081:127.0.0.1:8081 shop-host`, and open `http://127.0.0.1:8081/login#<token>` with the token from the shop host's token file. Do not expose the wallet through a proxy or a public bind.
 - **Request handling:** the gateway rejects `Transfer-Encoding` (`501`), malformed, repeated or conflicting `Content-Length` and any request head that two HTTP readers could understand differently (`400`), and oversized requests (`413`, `431`). Each connection is read and answered on its own thread, with deadlines on the whole read and the whole write (`408`) and a limit on open connections (`503`), so a slow client cannot stall the gateway.
+- **Webhooks:** sent only over HTTPS with certificates checked (plain HTTP only to a loopback address, checked again after the name is resolved), never following a redirect. Each delivery is signed with the time it is sent, and each event has one id for all its deliveries, so a receiver that follows [step 3](#checkout-for-merchants) refuses a replayed or repeated notification. The queue of undelivered events (`<wallet>.webhooks`, or `.testnet.webhooks` and `.devnet.webhooks`) is sealed with ChaCha20-Poly1305 under a key derived from the webhook secret (on Linux and macOS the file is also readable by its owner only).
 - **Atomic-swap contract:** `swaps/CreditAtomicSwap.sol` records the amount of ERC-20 tokens actually received and reverts if it is less than the amount asked for.
 
 ### Use as a library
