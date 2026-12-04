@@ -35,7 +35,7 @@
 //! Stage-4 **Zero-Dependency HTTP/JSON Consumer Wallet & Merchant POS Gateway** (`xcr-gateway`).
 //!
 //! Exposes a lightweight `std::net::TcpListener` HTTP/1.1 server backed by real Curve25519
-//! 672-byte `BulletproofRange64` range proofs, Privacy Pool `ProofOfInnocence` verification,
+//! 672-byte `BulletproofRange64` range proofs,
 //! encrypted `ISO-20022` commercial receipts, `Savings Vault` wrench-attack cancellation,
 //! `MobileLightClient` Merkle proofs, and `PersistentLedger` (`XCRWAL01`) crash-safe storage.
 

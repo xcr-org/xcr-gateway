@@ -193,8 +193,7 @@
       const amt = encodeURIComponent(document.getElementById('payAmount').value);
       const inv = encodeURIComponent(document.getElementById('payInvoice').value);
       const to = encodeURIComponent(document.getElementById('payTo').value);
-      const reg = document.getElementById('payRegulated').checked ? '1' : '0';
-      const res = await apiPost(`/api/pay?amount=${amt}&invoice=${inv}&to=${to}&regulated=${reg}`);
+      const res = await apiPost(`/api/pay?amount=${amt}&invoice=${inv}&to=${to}`);
       const box = document.getElementById('posResult');
       if (res.accepted) {
         box.innerHTML = `

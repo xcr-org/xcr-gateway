@@ -78,10 +78,6 @@
         <label>Encrypted Stealth Memo (`<= 64B` X25519)
           <input type="text" id="payInvoice" value="POS-ZRH-COFFEE-0108" />
         </label>
-        <label style="flex-direction:row;align-items:center;gap:8px;color:var(--text);">
-          <input type="checkbox" id="payRegulated" checked />
-          Attach ZK Proof of Innocence
-        </label>
         <button onclick="tapPay()">Tap to Pay (672B Bulletproof + 65B Schnorr)</button>
         <div id="posResult" class="receipt">
           <span style="color:var(--muted)">Ready for 1-RTT payment (0.0005 XCR micro-fee).</span>

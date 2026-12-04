@@ -36,7 +36,7 @@
 
 use std::time::Duration;
 
-use xcr_crypto::{Scalar, domain_hash, encrypt_stealth_memo};
+use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{BearerVoucher, EncryptedActivityLog};
 use xcr_types::{Amount, Transaction, TransactionKind};
@@ -85,11 +85,15 @@ impl LiveWalletGateway {
                 Some(memo.trim().to_owned())
             },
         );
-        let (stealth_out, kdf, _, _) = voucher.derive_claim_material();
+        let (stealth_out, _kdf, _, _) = voucher.derive_claim_material();
+        // Not from `kdf`: the claim publishes it (XCR-07).
+        let memo_key = voucher.claim_memo_key();
 
-        let gamma =
-            Scalar::hash_from_parts("XCR.CLI.VOUCHER_GAMMA.V1", &[&kdf, &nonce.to_le_bytes()]);
-        let bp_seed = domain_hash("XCR.CLI.VOUCHER_BP.V1", &[&kdf, &nonce.to_le_bytes()]).0;
+        let gamma = Scalar::hash_from_parts(
+            "XCR.CLI.VOUCHER_GAMMA.V2",
+            &[&memo_key, &nonce.to_le_bytes()],
+        );
+        let bp_seed = domain_hash("XCR.CLI.VOUCHER_BP.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
         let Some((v_commit, bp_proof)) = BulletproofRange64::prove(amount, gamma, 64, &bp_seed)
         else {
             return r#"{"accepted":false,"error":"Bulletproof prove failed"}"#.to_owned();
@@ -105,7 +109,8 @@ impl LiveWalletGateway {
             commitment: commitment_hash,
             innocence_nullifier: None,
         };
-        let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&mut kp, &kind);
+        let (tx_id, sig_bytes) =
+            xcr_sdk::sign_fast_transfer(&seed_guard.chain_domain(), &mut kp, &kind);
 
         match rpc_call(
             self.node_addr,
@@ -127,7 +132,7 @@ impl LiveWalletGateway {
                 ..
             }) => {
                 let uri = voucher.to_uri();
-                let encrypted_memo = encrypt_stealth_memo(&kdf, memo);
+                let encrypted_memo = seal_stealth_memo(&memo_key, memo);
                 let _ = rpc_call(
                     self.node_addr,
                     &NodeRpcRequest::AnnounceStealthOutputV2 {
@@ -174,7 +179,7 @@ impl LiveWalletGateway {
         };
         let pocket_kp = xcr_sdk::pocket_keypair(master_seed);
         let (one_time_address, spend_pub, kdf, claim_signature) =
-            voucher.sign_claim_for(&self.pocket_addr);
+            voucher.sign_claim_for(&seed_guard.chain_domain(), &self.pocket_addr);
 
         match rpc_call(
             self.node_addr,

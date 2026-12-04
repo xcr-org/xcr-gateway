@@ -38,13 +38,12 @@
 use std::time::Duration;
 
 use xcr_crypto::{
-    Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash,
-    encrypt_stealth_memo,
+    Scalar, StealthMetaAddress, derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
 };
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{EncryptedActivityLog, parse_decimal_xcr};
 use xcr_types::{Amount, FeeSplit, Transaction, TransactionKind};
-use xcr_zk::{BulletproofRange64, ProofOfInnocence};
+use xcr_zk::BulletproofRange64;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
@@ -96,7 +95,6 @@ impl LiveWalletGateway {
         base_amount: Amount,
         invoice: &str,
         recipient: &str,
-        regulated: bool,
     ) -> String {
         let Some(ref seed_guard) = self.unlocked_seed else {
             return r#"{"accepted":false,"error":"wallet is locked — enter passphrase first"}"#
@@ -147,43 +145,23 @@ impl LiveWalletGateway {
             ],
         )
         .0;
-        let Some((stealth_out, shared_secret, memo_key)) =
+        let Some((stealth_out, _kdf, memo_key)) =
             derive_stealth_output_with_memo_key(&target_meta, &eph_seed)
         else {
             return r#"{"ok":false,"error":"recipient stealth address has an invalid ML-KEM key"}"#
                 .to_owned();
         };
 
-        let gamma = Scalar::hash_from_parts(
-            "XCR.CLI.BP_GAMMA.V1",
-            &[&shared_secret, &nonce.to_le_bytes()],
-        );
-        let bp_seed = domain_hash(
-            "XCR.CLI.BP_SEED.V1",
-            &[&shared_secret, &nonce.to_le_bytes()],
-        )
-        .0;
+        // The blinding and the proof's randomness come from the output's memo key, never from
+        // `kdf`, which the recipient publishes when it claims (XCR-07).
+        let gamma =
+            Scalar::hash_from_parts("XCR.GW.BP_GAMMA.V2", &[&memo_key, &nonce.to_le_bytes()]);
+        let bp_seed = domain_hash("XCR.GW.BP_SEED.V2", &[&memo_key, &nonce.to_le_bytes()]).0;
         let Some((v_commit, bp_proof)) = BulletproofRange64::prove(amount, gamma, 64, &bp_seed)
         else {
             return r#"{"accepted":false,"error":"Bulletproof prove failed"}"#.to_owned();
         };
         let bp_bytes = bp_proof.to_bytes();
-
-        let (innocence_nullifier, zk_verified) = if regulated {
-            let root = self.clean_tree.root();
-            let path = self.clean_tree.inclusion_path(0).unwrap();
-            let ctx = format!("{effective_memo}:{nonce}");
-            if let Some(poi) =
-                ProofOfInnocence::generate(master_seed, self.clean_note, path, root, ctx.as_bytes())
-            {
-                let ok = poi.verify(&root, ctx.as_bytes());
-                (Some(poi.nullifier), ok)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
 
         let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
         let kind = TransactionKind::FastTransfer {
@@ -194,9 +172,10 @@ impl LiveWalletGateway {
             fee,
             nonce,
             commitment: commitment_hash,
-            innocence_nullifier,
+            innocence_nullifier: None,
         };
-        let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&mut kp, &kind);
+        let (tx_id, sig_bytes) =
+            xcr_sdk::sign_fast_transfer(&seed_guard.chain_domain(), &mut kp, &kind);
 
         let req = NodeRpcRequest::SubmitBulletproofFastPay {
             tx: Transaction {
@@ -218,7 +197,7 @@ impl LiveWalletGateway {
                 new_state_root,
                 ..
             }) => {
-                let encrypted_memo = encrypt_stealth_memo(&memo_key, &effective_memo);
+                let encrypted_memo = seal_stealth_memo(&memo_key, &effective_memo);
                 let _ = rpc_call(
                     self.node_addr,
                     &NodeRpcRequest::AnnounceStealthOutputV2 {
@@ -241,14 +220,13 @@ impl LiveWalletGateway {
                 );
                 let fs = FeeSplit::compute(fee);
                 format!(
-                    r#"{{"accepted":true,"tx_id":"{}","latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","zk_verified":{},"decrypted_invoice":"{}","state_root":"{}"}}"#,
+                    r#"{{"accepted":true,"tx_id":"{}","latency_ms":{},"bulletproof_bytes":{},"fee_worker":"{}","fee_endurance":"{}","fee_burned":"{}","decrypted_invoice":"{}","state_root":"{}"}}"#,
                     tx_id,
                     finality_latency_ms,
                     bp_bytes.len(),
                     fee_worker,
                     fs.endurance_deposit,
                     fee_burned,
-                    zk_verified,
                     json_escape(&effective_memo),
                     new_state_root
                 )
@@ -304,7 +282,7 @@ impl LiveWalletGateway {
                     json_escape(leg)
                 );
             };
-            let res = self.handle_pay(amt, note, dest, false);
+            let res = self.handle_pay(amt, note, dest);
             if !res.contains(r#""accepted":true"#) {
                 return res;
             }

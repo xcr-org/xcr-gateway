@@ -34,7 +34,7 @@
 
 //! Live Network-Connected Consumer Wallet & Merchant POS Gateway (`xcr-gateway --testnet --wallet <PATH>`).
 //!
-//! Includes CSRF session-token protection (`X-XCR-Token`), `XCRENC01` memory-hard wallet lock/unlock,
+//! Includes CSRF session-token protection (`X-XCR-Token`), memory-hard sealed wallet lock/unlock,
 //! natural decimal `XCR` parsing, AEAD-encrypted local activity history (`<wallet>.history`),
 //! zero-click stealth auto-sweeping, visual `@contacts`, QR checkout, and Bearer Cash Vouchers.
 //!
@@ -55,7 +55,6 @@ use xcr_sdk::{
     PaymentRequestUri, QrCode, UnlockedSeed, format_pay_button_json, format_well_known_pay_json,
 };
 use xcr_types::{Address, Amount, Hash32, VaultState};
-use xcr_zk::{AssociationTree, BlindedCommitment};
 
 use self::request::{body_string_param, body_u8_param, parse_amount_or_chips, request_host};
 use self::unlock_limiter::UnlockRateLimiter;
@@ -99,8 +98,6 @@ struct LiveWalletGateway {
     /// The network this gateway serves, which picks the wallet's keys.
     network: NetworkProfile,
     vault: VaultState,
-    clean_tree: AssociationTree,
-    clean_note: BlindedCommitment,
     csrf_token: String,
     rendered_wallet_html: String,
     scanned_non_mine: HashSet<Address>,
@@ -165,7 +162,7 @@ pub fn serve_live_wallet_gateway(
     )
 }
 
-/// Serves the Browser Wallet & Merchant POS Terminal with an optional initial `XCRENC01` passphrase.
+/// Serves the Browser Wallet & Merchant POS Terminal with an optional initial wallet passphrase.
 pub fn serve_live_wallet_gateway_with_password(
     listeners: GatewayListeners,
     wallet_path: &Path,
@@ -950,11 +947,10 @@ pub fn serve_live_wallet_gateway_with_options(
                 let to = query_param(query, "to")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let regulated = query_param(query, "regulated") != Some("0");
                 (
                     "200 OK",
                     "application/json",
-                    Cow::Owned(gw.handle_pay(amount, &invoice, &to, regulated)),
+                    Cow::Owned(gw.handle_pay(amount, &invoice, &to)),
                 )
             }
             ("POST", "/api/voucher/create") => {
