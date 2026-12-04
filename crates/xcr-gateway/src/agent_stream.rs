@@ -132,6 +132,9 @@ use crate::agent_pay::{escape_attr, parse_kv_attributes};
 use crate::http::{ChunkedResponse, HttpResponseStream};
 use crate::{json_escape, write_http_response};
 
+mod persistence;
+use persistence::StreamStore;
+
 pub mod client;
 
 /// The `WWW-Authenticate` scheme of a streaming challenge.
@@ -824,8 +827,8 @@ pub struct StreamHub {
     payee: Address,
     network: String,
     secret: [u8; 32],
-    /// Folder for vouchers awaiting settlement (`None` keeps them in memory only, for tests).
-    store_dir: Option<PathBuf>,
+    /// Durable stream records (`None` keeps them in memory only, for tests).
+    store: StreamStore,
 }
 
 impl StreamHub {
@@ -838,40 +841,8 @@ impl StreamHub {
         node_addr: SocketAddr,
         store_dir: Option<PathBuf>,
     ) -> Arc<Self> {
-        let mut pending = BTreeMap::new();
-        let mut open_channels = BTreeMap::new();
-        let mut income = VecDeque::new();
-        if let Some(dir) = &store_dir
-            && let Ok(entries) = std::fs::read_dir(dir)
-        {
-            let most = MAX_PENDING_SETTLEMENTS + MAX_KNOWN_CHANNELS + MAX_QUEUED_INCOME;
-            for entry in entries.flatten().take(most * 2) {
-                let path = entry.path();
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                if name.ends_with(".voucher") {
-                    if let Some(v) = PayChanVoucher::from_uri(&text)
-                        && pending.len() < MAX_PENDING_SETTLEMENTS
-                    {
-                        pending.insert(v.channel_id, v);
-                    }
-                } else if let Some(hex) = name.strip_suffix(".channel") {
-                    if let Some(id) = xcr_sdk::hex_decode_array::<32>(hex).map(Hash32)
-                        && let Some(ch) = OpenChannel::from_line(&text)
-                        && open_channels.len() < MAX_KNOWN_CHANNELS
-                    {
-                        open_channels.insert(id, ch);
-                    }
-                } else if let Some(paid) = StreamIncome::from_file(&name, &text)
-                    && income.len() < MAX_QUEUED_INCOME
-                {
-                    income.push_back(paid);
-                }
-            }
-        }
+        let store = StreamStore::new(store_dir);
+        let (pending, open_channels, income) = store.load();
         Arc::new(Self {
             state: Mutex::new(HubState {
                 resources,
@@ -889,7 +860,7 @@ impl StreamHub {
             payee,
             network: network.into(),
             secret: os_random_32(),
-            store_dir,
+            store,
         })
     }
 
@@ -987,22 +958,6 @@ impl StreamHub {
         }
     }
 
-    fn channel_path(&self, channel_id: &Hash32) -> Option<PathBuf> {
-        self.store_dir
-            .as_ref()
-            .map(|d| d.join(format!("{}.channel", channel_id.to_hex())))
-    }
-
-    /// Writes `text` to `path` whole, or not at all.
-    fn write_file(path: &std::path::Path, text: &str) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)
-    }
-
     /// Records that `channel` is open on chain and must be closed when it expires. Kept on disk
     /// too, so a gateway that restarts still returns the deposit.
     fn remember_channel(&self, channel: &ChannelState, resource: &str) {
@@ -1018,9 +973,7 @@ impl StreamHub {
         record.resource = resource.to_owned();
         let line = record.to_line();
         drop(st);
-        if let Some(path) = self.channel_path(&channel.channel_id) {
-            let _ = Self::write_file(&path, &line);
-        }
+        self.store.write_channel(&channel.channel_id, &line);
     }
 
     fn forget_channel(&self, channel_id: &Hash32, returned: bool) {
@@ -1032,9 +985,7 @@ impl StreamHub {
             }
         }
         drop(st);
-        if let Some(path) = self.channel_path(channel_id) {
-            let _ = std::fs::remove_file(path);
-        }
+        self.store.remove_channel(channel_id);
     }
 
     /// Channels this gateway still has to close when they expire.
@@ -1051,9 +1002,7 @@ impl StreamHub {
         let queued: Vec<StreamIncome> = self.lock().income.drain(..).collect();
         for paid in queued {
             record(&paid);
-            if let Some(dir) = &self.store_dir {
-                let _ = std::fs::remove_file(dir.join(paid.file_name()));
-            }
+            self.store.remove_income(&paid);
         }
     }
 
@@ -1339,17 +1288,8 @@ impl StreamHub {
         )
     }
 
-    fn voucher_path(&self, channel_id: &Hash32) -> Option<PathBuf> {
-        self.store_dir
-            .as_ref()
-            .map(|d| d.join(format!("{}.voucher", channel_id.to_hex())))
-    }
-
     fn store_voucher(&self, v: &PayChanVoucher) -> io::Result<()> {
-        match self.voucher_path(&v.channel_id) {
-            Some(path) => Self::write_file(&path, &v.to_uri()),
-            None => Ok(()),
-        }
+        self.store.write_voucher(v)
     }
 
     /// Takes a voucher for session `id`. It is accepted only if it is for the session's channel,
@@ -1638,12 +1578,9 @@ impl StreamHub {
         if let Some(paid) = &paid {
             // On disk before it is queued, like the voucher was: income is not to be lost with
             // the process either.
-            if let Some(dir) = &self.store_dir {
-                let line = format!("{} {}", paid.amount.bits(), paid.resource);
-                let _ = Self::write_file(&dir.join(paid.file_name()), &line);
-            }
-            if let (Some(path), Some(line)) = (self.channel_path(channel_id), &record_line) {
-                let _ = Self::write_file(&path, line);
+            self.store.write_income(paid);
+            if let Some(line) = &record_line {
+                self.store.write_channel(channel_id, line);
             }
             if st.income.len() >= MAX_QUEUED_INCOME {
                 st.income.pop_front();
@@ -1654,13 +1591,12 @@ impl StreamHub {
             // Only drop the voucher that was submitted: a newer one may have replaced it.
             if st.pending.get(channel_id) == Some(&v) {
                 st.pending.remove(channel_id);
-                if let Some(path) = self.voucher_path(channel_id)
-                    && !st
-                        .sessions
-                        .values()
-                        .any(|s| s.channel.channel_id == *channel_id)
+                if !st
+                    .sessions
+                    .values()
+                    .any(|s| s.channel.channel_id == *channel_id)
                 {
-                    let _ = std::fs::remove_file(path);
+                    self.store.remove_voucher(channel_id);
                 }
             }
             if let Some(k) = st.channels.get_mut(channel_id) {
