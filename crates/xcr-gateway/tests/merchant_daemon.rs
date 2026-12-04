@@ -19,8 +19,9 @@ use xcr_cli::{
     cli_get_balance, cli_init_wallet, cli_scan_and_claim_stealth_v2, cli_shutdown_daemon,
 };
 use xcr_gateway::http_request;
-use xcr_gateway::live_wallet::serve_live_wallet_gateway;
+use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
 use xcr_gateway::operator::{OperatorToken, operator_request, token_path_for_wallet};
+use xcr_gateway::webhook::CheckoutIntent;
 use xcr_net::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{http_request as wallet_http, json_bool_field, json_string_field};
@@ -116,12 +117,16 @@ fn start_gateway(shop: &Path, node: SocketAddr) -> ShopGateway {
     let shop_path = shop.to_path_buf();
     let token_path = token_path_for_wallet(shop, xcr_consensus::NetworkProfile::LocalDevnet);
     std::thread::spawn(move || {
-        let _ = serve_live_wallet_gateway(
+        let _ = serve_live_wallet_gateway_with_options(
             xcr_gateway::GatewayListeners::both(public_listener, listener),
             &shop_path,
             node,
             "practice".into(),
             xcr_consensus::NetworkProfile::LocalDevnet,
+            LiveGatewayOptions {
+                webhook_secret: SHOP_SECRET.into(),
+                ..LiveGatewayOptions::default()
+            },
         );
     });
     for _ in 0..400 {
@@ -135,6 +140,14 @@ fn start_gateway(shop: &Path, node: SocketAddr) -> ShopGateway {
         std::thread::sleep(Duration::from_millis(25));
     }
     panic!("the gateway wrote no operator token");
+}
+
+/// The shop's secret: its server signs checkout intents with it.
+const SHOP_SECRET: &str = "whsec_merchant_test_shop_secret";
+
+/// The checkout intent the shop's server signs for `invoice` at `price`, as query parameters.
+fn intent(invoice: &str, price: &str) -> String {
+    CheckoutIntent::sign(SHOP_SECRET, invoice, xcr(price).bits(), now() + 600).to_query()
 }
 
 fn xcr(s: &str) -> Amount {
@@ -169,7 +182,10 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     let (code, body) = http_request(
         gw,
         "GET",
-        "/api/invoice-uri?amount=4.95&invoice=POS-21&memo=Coffee&receipt=1",
+        &format!(
+            "/api/invoice-uri?{}&memo=Coffee&receipt=1",
+            intent("POS-21", "4.95")
+        ),
     )
     .unwrap();
     assert_eq!(code, 200, "{body}");
@@ -333,7 +349,10 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_pocket() {
     let (_, body) = http_request(
         gw,
         "GET",
-        "/api/invoice-uri?pocket=1&receipt=1&tr=1&amount=3&invoice=DEP-88213&vasp=Example%20Exchange",
+        &format!(
+            "/api/invoice-uri?pocket=1&receipt=1&tr=1&{}&vasp=Example%20Exchange",
+            intent("DEP-88213", "3")
+        ),
     )
     .unwrap();
     let link = json_string_field(&body, "uri").unwrap();

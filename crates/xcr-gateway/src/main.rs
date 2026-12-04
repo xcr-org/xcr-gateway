@@ -277,7 +277,7 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--wallet-http 127.0.0.1:8081] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook http://HOST:PORT/PATH --webhook-secret SECRET] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
+                    "Usage: xcr-gateway [--http 127.0.0.1:8080] [--wallet-http 127.0.0.1:8081] [--testnet | --devnet | --mainnet] [--node IP:PORT] [--wallet PATH] [--password PASS] [--webhook https://HOST/PATH] [--webhook-secret SECRET] [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... [--open] [--data-dir PATH] [--relay] [--explorer] [--seeds Name=IP:PORT,...] [--snapshot FILE] (got '{other}')"
                 );
                 process::exit(2);
             }
@@ -288,15 +288,23 @@ fn main() {
     // was public, so anyone could have forged a "payment received" notification. No secret is
     // ever printed: terminal output often ends up in service logs.
     const MAKE_ONE: &str = "Use a long random value that your server also knows, for example the output of `openssl rand -hex 32`, and keep it private.";
+    // The same secret checks the checkout intents the shop's server signs (`webhook`), so it
+    // may be given without a webhook.
+    if let Some(url) = &webhook_url
+        && let Err(e) = xcr_gateway::webhook::check_webhook_url(url)
+    {
+        eprintln!("--webhook {url}: {e}");
+        process::exit(2);
+    }
     let webhook_secret = match (&webhook_url, webhook_secret) {
-        (None, s) => s.unwrap_or_default(),
+        (None, None) => String::new(),
         (Some(_), None) => {
             eprintln!(
                 "--webhook needs a secret to sign notifications with. Set --webhook-secret or XCR_WEBHOOK_SECRET. {MAKE_ONE}"
             );
             process::exit(2);
         }
-        (Some(_), Some(s)) => {
+        (_, Some(s)) => {
             if let Err(e) = xcr_gateway::webhook::check_webhook_secret(&s) {
                 eprintln!("--webhook-secret: {e}. {MAKE_ONE}");
                 process::exit(2);

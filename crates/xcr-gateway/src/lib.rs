@@ -35,6 +35,7 @@
 pub mod agent_pay;
 pub mod agent_stream;
 pub mod explorer;
+pub mod hmac;
 mod http;
 mod http_guard;
 pub mod jsonrpc;

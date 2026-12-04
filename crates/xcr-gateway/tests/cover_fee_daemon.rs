@@ -15,13 +15,38 @@ use std::process::{Child, Command, Stdio};
 use xcr_cli::payments::{PaymentsAction, PaymentsCtx, PaymentsView, run};
 use xcr_cli::{cli_get_balance, cli_init_wallet, cli_shutdown_daemon};
 use xcr_gateway::http_request;
-use xcr_gateway::live_wallet::serve_live_wallet_gateway;
+use xcr_gateway::live_wallet::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
+use xcr_gateway::webhook::CheckoutIntent;
 use xcr_net::NodeRpcResponse;
 use xcr_node::run_node_daemon;
 use xcr_sdk::checkout::{fee_cover_url, json_string_field};
 use xcr_types::{Amount, Hash32, MIN_BASE_FEE_BITS};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_COVER_DAEMON_DATADIR";
+/// The shop's secret: its server signs checkout intents with it.
+const SHOP_SECRET: &str = "whsec_cover_fee_test_shop_secret";
+
+/// The checkout intent the shop's server signs for `invoice` at `price`, as query parameters.
+fn intent(invoice: &str, price: Amount) -> String {
+    CheckoutIntent::sign(SHOP_SECRET, invoice, price.bits(), now() + 600).to_query()
+}
+
+/// Serves the shop's public listener, with its secret.
+fn serve_shop(listener: TcpListener, shop: PathBuf, node: SocketAddr) {
+    std::thread::spawn(move || {
+        let _ = serve_live_wallet_gateway_with_options(
+            xcr_gateway::GatewayListeners::public_only(listener),
+            &shop,
+            node,
+            "practice".into(),
+            xcr_consensus::NetworkProfile::LocalDevnet,
+            LiveGatewayOptions {
+                webhook_secret: SHOP_SECRET.into(),
+                ..LiveGatewayOptions::default()
+            },
+        );
+    });
+}
 
 struct DaemonGuard {
     child: Option<Child>,
@@ -118,22 +143,17 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     // Customers reach the shop on its public listener.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
-    let shop_path = shop.clone();
-    std::thread::spawn(move || {
-        let _ = serve_live_wallet_gateway(
-            xcr_gateway::GatewayListeners::public_only(listener),
-            &shop_path,
-            node,
-            "practice".into(),
-            xcr_consensus::NetworkProfile::LocalDevnet,
-        );
-    });
+    serve_shop(listener, shop.clone(), node);
 
     // The shop's checkout hands out a link that offers to cover the fee.
+    let price = Amount::from_chips(495).unwrap();
     let (code, body) = http_request(
         gw,
         "GET",
-        "/api/invoice-uri?amount=4.95&invoice=POS-7&memo=Coffee&cover=1",
+        &format!(
+            "/api/invoice-uri?{}&memo=Coffee&cover=1",
+            intent("POS-7", price)
+        ),
     )
     .unwrap();
     assert_eq!(code, 200, "{body}");
@@ -146,7 +166,6 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
 
     let shop_start = balance(&shop, node);
     let customer_start = balance(&customer, node);
-    let price = Amount::from_chips(495).unwrap();
     let ctx = PaymentsCtx {
         seed: Some(customer_seed),
         node,
@@ -180,6 +199,62 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     // The checkout sees the invoice as paid.
     let (_, status) = http_request(gw, "GET", "/api/checkout-status?inv=POS-7").unwrap();
     assert!(status.contains(r#""paid":true"#), "{status}");
+
+    // A buyer who pays a cent against a 4.95 order, with a link edited to ask a cent, or who
+    // asks the checkout to reprice the order, has not paid it.
+    let (_, body) = http_request(
+        gw,
+        "GET",
+        &format!(
+            "/api/invoice-uri?{}&memo=Tea&cover=1",
+            intent("POS-8", price)
+        ),
+    )
+    .unwrap();
+    let pos8 = json_string_field(&body, "uri").unwrap();
+    for (target, want) in [
+        ("/api/invoice-uri?amount=0.01&invoice=POS-8&cover=1", 403),
+        (
+            &format!(
+                "/api/invoice-uri?{}&cover=1",
+                intent("POS-8", price).replace("amount_bits=4950000", "amount_bits=10000")
+            ) as &str,
+            403,
+        ),
+        (
+            &format!(
+                "/api/invoice-uri?{}&cover=1",
+                intent("POS-8", Amount::from_chips(1).unwrap())
+            ),
+            409,
+        ),
+    ] {
+        let (code, body) = http_request(gw, "GET", target).unwrap();
+        assert_eq!(code, want, "{target}: {body}");
+    }
+    let cent = Amount::from_chips(1).unwrap();
+    let tiny_link = pos8.replace("chips=495", "chips=1");
+    assert_ne!(tiny_link, pos8);
+    run(
+        PaymentsAction::PayWithCoveredFee {
+            link: tiny_link,
+            amount: cent,
+        },
+        &ctx,
+        &mut view,
+    )
+    .unwrap();
+    let (_, status) = http_request(
+        gw,
+        "GET",
+        &format!(
+            "/api/checkout-status?inv=POS-8&min_xcr=0.01&{}",
+            intent("POS-8", cent)
+        ),
+    )
+    .unwrap();
+    assert_eq!(status, r#"{"paid":false}"#);
+    let customer_start = customer_start.checked_sub(cent).unwrap();
 
     // The shop won't cover a payment to someone else, and nothing is spent.
     let elsewhere = xcr_sdk::checkout::with_fee_cover(
@@ -223,16 +298,7 @@ fn wallet_opens_the_shops_pay_button_and_pays_it() {
     // Customers reach the shop on its public listener.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gw = listener.local_addr().unwrap();
-    let shop_path = shop.clone();
-    std::thread::spawn(move || {
-        let _ = serve_live_wallet_gateway(
-            xcr_gateway::GatewayListeners::public_only(listener),
-            &shop_path,
-            node,
-            "practice".into(),
-            xcr_consensus::NetworkProfile::LocalDevnet,
-        );
-    });
+    serve_shop(listener, shop.clone(), node);
 
     // The wallet opens the shop's pay button from its web address.
     let ctx = PaymentsCtx {

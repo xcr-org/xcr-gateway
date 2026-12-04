@@ -76,7 +76,8 @@ xcr-gateway --explorer --http 127.0.0.1:8080
 | `--node IP:PORT` | The node to use. Without it, the gateway uses the list of nodes saved beside the wallet. |
 | `--wallet PATH` | The wallet file. The default is `./credit.wallet`. |
 | `--password PASS` | The wallet file's passphrase, if it is encrypted. |
-| `--webhook URL` | Send a signed `POST` when a payment settles. Requires a secret of at least 16 characters, from `--webhook-secret SECRET` or the `XCR_WEBHOOK_SECRET` environment variable. The environment variable keeps the secret out of the process list. |
+| `--webhook URL` | Send a signed `POST` when a payment settles, to an `https://` URL (sent with the system's `curl`, TLS 1.2 or later) or an `http://` one. Requires the shop's secret. See [Checkout for merchants](#checkout-for-merchants). |
+| `--webhook-secret SECRET` | The shop's secret, at least 16 characters: it signs webhooks and checks the checkout intents the shop's server signs. The `XCR_WEBHOOK_SECRET` environment variable does the same and keeps the secret out of the process list. Without a secret the public checkout opens no invoices. |
 | `--stream SPEC` | Sell a metered stream. Repeat the option for each stream. Example: `--stream v1/chat,unit=sse-event,price_pico=250000,interval=20,credit=40,max_units=100000,upstream=http://127.0.0.1:9000/v1/chat`. Requires the live wallet (`--testnet`, `--mainnet`, `--node` or `--wallet`). |
 | `--open` | Open the wallet page in your browser, signed in with the operator token. Requires `--wallet-http`. With `--explorer`, it opens the explorer page. |
 | `--relay` | Run the relay desk only. It holds no wallet and uses `--http` only. |
@@ -86,6 +87,60 @@ xcr-gateway --explorer --http 127.0.0.1:8080
 | `--version` | Print the version and exit. |
 
 With no network, node or wallet flag, the gateway runs standalone: it serves the wallet and point-of-sale page over a chain that the process runs itself, which is useful for trying the interface.
+
+### Checkout for merchants
+
+The price of an order always comes from the shop's server, never from the web page: a buyer can edit a page, not a signature.
+
+**1. Sign a checkout intent on your server** for each order, with the shop's secret (`--webhook-secret`):
+
+```
+amount_bits = price in bits (1 XCR = 1,000,000 bits), e.g. 4950000 for 4.95 XCR
+expires     = unix seconds, at most 30 days ahead
+sig         = hex( HMAC-SHA256( secret, "xcr-checkout-intent.v1.{amount_bits}.{expires}.{invoice}" ) )
+```
+
+```python
+import hmac, hashlib, time
+expires = int(time.time()) + 900
+msg = f"xcr-checkout-intent.v1.{amount_bits}.{expires}.{invoice}".encode()
+sig = hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
+```
+
+In Rust, `xcr_gateway::webhook::CheckoutIntent::sign(secret, invoice, amount_bits, expires)`. An invoice is 4 to 128 characters.
+
+**2. Put it on the pay button:**
+
+```html
+<script src="https://pay.shop.example/embed/xcr-checkout.js"></script>
+<div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000"
+     data-expires="1767225600" data-sig="…64 hex…" data-memo="Indie Game Key"></div>
+```
+
+The button passes the intent to `GET /api/invoice-uri?invoice=…&amount_bits=…&expires=…&sig=…` and to `GET /api/checkout-status`. On the public listener `/api/invoice-uri` answers `403` for an intent that is missing, altered, signed with another secret or expired, and `409` for an invoice that is already open at another price: an invoice's price never changes. A link that names no invoice (a plain payment request) needs no intent. `/api/checkout-status` says `"paid":true` only once what was paid towards the invoice reaches the intent's price; an invoice the shop never priced is never paid. The shop's own terminal (the wallet listener) opens invoices with `amount=` directly.
+
+**3. Verify each webhook.** A payment that settles is `POST`ed to `--webhook` as JSON:
+
+```json
+{"id":"evt_…","event":"payment.settled","timestamp":1767225000,"invoice":"ORDER-1042",
+ "expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR",
+ "bits":4950000,"one_time_address":"…","memo":"ORDER-1042: Indie Game Key"}
+```
+
+`received_bits` is everything received for the invoice so far, this payment included. `expected_bits` and `paid` are `null` when the gateway holds no intent for the invoice (for example after a restart): compare the amount with your order yourself. Use `id` to ignore a delivery you have already handled.
+
+The header `X-XCR-Signature: t=<unix seconds>,v1=<hex>` signs it with standard HMAC-SHA256 (RFC 2104) over `"{t}.{raw body}"`. Check it on the raw body, before parsing the JSON, and refuse a timestamp more than 5 minutes from your clock, which stops a captured delivery from being replayed:
+
+```python
+def verify(secret, raw_body, header, tolerance=300):
+    parts = dict(p.split("=", 1) for p in header.split(","))   # several v1= are allowed while a secret changes
+    t = int(parts["t"])
+    want = hmac.new(secret.encode(), f"{t}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    sigs = [v for k, v in (p.split("=", 1) for p in header.split(",")) if k == "v1"]
+    return any(hmac.compare_digest(want, s) for s in sigs) and abs(time.time() - t) <= tolerance
+```
+
+In Rust, `xcr_gateway::webhook::verify_webhook_signature(secret, body, header, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)`.
 
 ### Security notes
 

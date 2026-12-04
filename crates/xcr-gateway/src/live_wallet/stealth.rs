@@ -11,7 +11,6 @@ use xcr_types::Amount;
 
 use super::{LIVE_RPC_TIMEOUT, LiveWalletGateway};
 use crate::json_escape;
-use crate::webhook::dispatch_signed_webhook;
 
 pub(super) const STEALTH_SWEEP_DEBOUNCE: Duration = Duration::from_millis(1_000);
 
@@ -127,15 +126,12 @@ impl LiveWalletGateway {
                             dec_memo.as_deref().unwrap_or(""),
                         );
                     }
-                    if let Some(ref wh_url) = self.webhook_url {
-                        let u = wh_url.clone();
-                        let sec = self.webhook_secret.clone();
-                        let ot_s = one_time_address.short_hex();
-                        let m_s = dec_memo.clone().unwrap_or_default();
-                        std::thread::spawn(move || {
-                            let _ = dispatch_signed_webhook(&u, &sec, claimed_amount, &ot_s, &m_s);
-                        });
-                    }
+                    self.notify_webhook(
+                        claimed_amount,
+                        one_time_address.short_hex(),
+                        dec_memo.clone().unwrap_or_default(),
+                        true,
+                    );
                     if let Some(m) = dec_memo {
                         memos_json.push(format!("\"{}\"", json_escape(&m)));
                     }

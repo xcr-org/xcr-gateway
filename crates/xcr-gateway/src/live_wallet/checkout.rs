@@ -8,38 +8,170 @@ use xcr_sdk::EncryptedActivityLog;
 use xcr_types::Amount;
 
 use super::LiveWalletGateway;
+use super::invoices::reference_of;
 use crate::json_escape;
-use crate::webhook::dispatch_signed_webhook;
+use crate::server::Surface;
+use crate::webhook::{CheckoutIntent, PaymentEvent, dispatch_signed_webhook};
 
 /// Smallest payment the shop covers the network fee for (0.01 XCR).
 pub(super) const COVER_FEE_MIN_PAYMENT_BITS: u64 = 10_000;
 
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn error_json(why: &str) -> String {
+    format!(r#"{{"error":"{}"}}"#, json_escape(why))
+}
+
+/// The checkout's answer for invoice `inv`: paid once what was paid towards it reaches the price
+/// the shop set (`expected_bits`). An invoice with no price from the shop is never paid, whatever
+/// arrived for it.
+pub(super) fn checkout_answer(inv: &str, expected_bits: Option<u64>, settled_bits: u64) -> String {
+    match expected_bits {
+        Some(expected) if settled_bits >= expected => format!(
+            r#"{{"paid":true,"amount":"{}","invoice":"{}"}}"#,
+            Amount::from_bits(settled_bits).format_symbolic(),
+            json_escape(inv)
+        ),
+        _ => r#"{"paid":false}"#.to_owned(),
+    }
+}
+
 impl LiveWalletGateway {
-    pub(super) fn checkout_status_json(&mut self, inv: &str, min_bits: u64) -> String {
+    /// Opens the invoice a `GET /api/invoice-uri` asks for and returns its name and price, or
+    /// the status and JSON to refuse it with.
+    ///
+    /// On the public listener the price comes only from a checkout intent the shop's server
+    /// signed (`crate::webhook::CheckoutIntent`); a link that names no invoice opens nothing. On
+    /// the wallet listener (the shop's own terminal, its operator only) the query's `amount`
+    /// opens it. Either way an invoice that exists is never given another price.
+    pub(super) fn open_invoice(
+        &mut self,
+        surface: Surface,
+        query: &str,
+    ) -> Result<(String, Amount), (&'static str, String)> {
+        let now = now_unix();
+        let named = crate::query_param(query, "invoice")
+            .map(crate::percent_decode)
+            .unwrap_or_default();
+        if let Some(intent) = CheckoutIntent::from_query(query) {
+            intent
+                .verify(&self.webhook_secret, now)
+                .map_err(|e| ("403 Forbidden", error_json(e)))?;
+            self.invoices
+                .register(
+                    &intent.invoice,
+                    intent.amount_bits,
+                    Some(intent.expires_unix),
+                    now,
+                )
+                .map_err(|e| ("409 Conflict", error_json(e)))?;
+            return Ok((intent.invoice, Amount::from_bits(intent.amount_bits)));
+        }
+        let amount = super::request::parse_amount_or_chips(query, 100);
+        if named.is_empty() {
+            return Ok((named, amount));
+        }
+        if named.len() > 128 {
+            return Err((
+                "400 Bad Request",
+                error_json("an invoice is at most 128 characters"),
+            ));
+        }
+        match surface {
+            Surface::Public => Err((
+                "403 Forbidden",
+                error_json(
+                    "an invoice on the public checkout needs a checkout intent signed by the shop's server (invoice, amount_bits, expires, sig)",
+                ),
+            )),
+            Surface::Wallet => {
+                if amount.bits() > 0 {
+                    self.invoices
+                        .register(&named, amount.bits(), None, now)
+                        .map_err(|e| ("409 Conflict", error_json(e)))?;
+                }
+                Ok((named, amount))
+            }
+        }
+    }
+
+    /// `GET /api/checkout-status?inv=…`, with the order's checkout intent if the page has it
+    /// (which opens an invoice this gateway does not know yet, after a restart).
+    pub(super) fn checkout_status_json(&mut self, inv: &str, query: &str) -> String {
         if inv.len() < 4 || inv.len() > 128 {
             return r#"{"paid":false}"#.to_owned();
         }
+        if self.invoices.expected(inv).is_none()
+            && let Some(intent) = CheckoutIntent::from_query(query)
+            && intent.invoice == inv
+            && intent.verify(&self.webhook_secret, now_unix()).is_ok()
+        {
+            let _ = self.invoices.register(
+                inv,
+                intent.amount_bits,
+                Some(intent.expires_unix),
+                now_unix(),
+            );
+        }
         let _ = self.sweep_gateway_stealth_outputs(false);
+        let Some(expected) = self.invoices.expected(inv) else {
+            return r#"{"paid":false}"#.to_owned();
+        };
         let Some(ref seed) = self.unlocked_seed else {
             return r#"{"paid":false}"#.to_owned();
         };
-        let required_bits = self
-            .issued_invoices
-            .get(inv)
-            .copied()
-            .unwrap_or(0)
-            .max(min_bits)
-            .max(1);
         let log = EncryptedActivityLog::load(&self.sidecar_path("history"), seed.as_bytes());
-        let settled_bits = paid_towards_reference(&log, inv);
-        if settled_bits >= required_bits {
-            return format!(
-                r#"{{"paid":true,"amount":"{}","invoice":"{}"}}"#,
-                Amount::from_bits(settled_bits).format_symbolic(),
-                json_escape(inv)
-            );
-        }
-        r#"{"paid":false}"#.to_owned()
+        checkout_answer(inv, Some(expected), paid_towards_reference(&log, inv))
+    }
+
+    /// Everything paid towards `reference` so far, in bits ([`paid_towards_reference`]).
+    fn paid_towards(&self, reference: &str) -> u64 {
+        self.unlocked_seed.as_ref().map_or(0, |s| {
+            paid_towards_reference(
+                &EncryptedActivityLog::load(&self.sidecar_path("history"), s.as_bytes()),
+                reference,
+            )
+        })
+    }
+
+    /// Tells the shop's webhook, if it has one, that `amount` arrived from `from` with `memo`.
+    /// For a checkout payment (`checkout`), the event names the invoice the memo names, its
+    /// price and everything received for it so far.
+    pub(super) fn notify_webhook(
+        &self,
+        amount: Amount,
+        from: String,
+        memo: String,
+        checkout: bool,
+    ) {
+        let Some(url) = self.webhook_url.clone() else {
+            return;
+        };
+        let (invoice, expected_bits) = match self.invoices.named_by(&memo) {
+            Some((inv, bits)) if checkout => (Some(inv.to_owned()), Some(bits)),
+            _ if checkout => (reference_of(&memo), None),
+            _ => (None, None),
+        };
+        let received_bits = invoice
+            .as_deref()
+            .map_or(amount.bits(), |inv| self.paid_towards(inv));
+        let event = PaymentEvent {
+            invoice,
+            expected_bits,
+            received_bits,
+            amount,
+            from,
+            memo,
+        };
+        let secret = self.webhook_secret.clone();
+        std::thread::spawn(move || {
+            let _ = dispatch_signed_webhook(&url, &secret, &event);
+        });
     }
 
     /// Covers the network fee of a customer's payment to this shop (`POST /api/cover-fee` with
@@ -61,10 +193,7 @@ impl LiveWalletGateway {
         if req.amount.bits() < COVER_FEE_MIN_PAYMENT_BITS {
             return fail("This shop covers fees for payments of 0.01 XCR or more.");
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = now_unix();
         match xcr_cli::payments::cover_fee_with_seed(&seed, &req, now, self.node_addr) {
             Ok(msg) => {
                 let memo = if req.invoice.is_empty() {
@@ -80,13 +209,7 @@ impl LiveWalletGateway {
                     req.payer().short_hex(),
                     memo.as_str(),
                 );
-                if let Some(ref wh_url) = self.webhook_url {
-                    let (u, sec, amt) = (wh_url.clone(), self.webhook_secret.clone(), req.amount);
-                    let from = req.payer().short_hex();
-                    std::thread::spawn(move || {
-                        let _ = dispatch_signed_webhook(&u, &sec, amt, &from, &memo);
-                    });
-                }
+                self.notify_webhook(req.amount, req.payer().short_hex(), memo, true);
                 format!(
                     r#"{{"accepted":true,"message":"{}","amount":"{}","tx":"{}"}}"#,
                     json_escape(&msg),
@@ -129,7 +252,7 @@ pub(super) fn memo_names_reference(memo: &str, reference: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLAIM_FEE_KIND, memo_names_reference, paid_towards_reference};
+    use super::{CLAIM_FEE_KIND, checkout_answer, memo_names_reference, paid_towards_reference};
     use xcr_sdk::EncryptedActivityLog;
     use xcr_types::Amount;
 
@@ -167,6 +290,25 @@ mod tests {
         assert_eq!(paid_towards_reference(&log, "ORDER-10"), 10);
         assert_eq!(paid_towards_reference(&log, ""), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before checkout intents, anyone could reopen an order at one bit through the public
+    /// invoice link, and a one-bit payment then counted as paid.
+    #[test]
+    fn a_tiny_payment_does_not_pay_an_order() {
+        let price = 4_950_000;
+        assert!(checkout_answer("ORDER-1", Some(price), price).contains(r#""paid":true"#));
+        assert!(checkout_answer("ORDER-1", Some(price), price + 1).contains(r#""paid":true"#));
+        assert_eq!(
+            checkout_answer("ORDER-1", Some(price), price - 1),
+            r#"{"paid":false}"#
+        );
+        assert_eq!(
+            checkout_answer("ORDER-1", Some(price), 1),
+            r#"{"paid":false}"#
+        );
+        // An order the shop never priced is not paid by whatever arrives for it.
+        assert_eq!(checkout_answer("ORDER-1", None, price), r#"{"paid":false}"#);
     }
 
     #[test]

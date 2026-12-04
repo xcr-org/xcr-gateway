@@ -36,6 +36,7 @@ use crate::{check_csrf_request_allowed, http_guard, json_escape, percent_decode,
 
 mod checkout;
 mod instruments;
+mod invoices;
 mod micropass;
 mod pay;
 mod recovery;
@@ -74,7 +75,8 @@ struct LiveWalletGateway {
     webhook_url: Option<String>,
     webhook_secret: String,
     unlock_limiter: UnlockRateLimiter,
-    issued_invoices: std::collections::BTreeMap<String, u64>,
+    /// The shop's open invoices and their prices (`invoices`).
+    invoices: invoices::Invoices,
     http402_gate: crate::agent_pay::Http402Gate,
     agent_pocket: crate::agent_pay::ScopedAgentPocket,
     /// The streams this gateway sells (`--stream`), and their sessions once the wallet is open.
@@ -90,7 +92,9 @@ pub struct LiveGatewayOptions {
     /// The wallet file's passphrase, if it is encrypted.
     pub initial_password: Option<String>,
     pub webhook_url: Option<String>,
-    /// Must pass [`crate::webhook::check_webhook_secret`] when `webhook_url` is set.
+    /// Signs webhooks and checks the shop's checkout intents (`crate::webhook`). Empty, or one
+    /// that passes [`crate::webhook::check_webhook_secret`]; required with `webhook_url`.
+    /// Without it the public checkout takes no invoices.
     pub webhook_secret: String,
     /// Metered streams to sell (`crate::agent_stream`), each under its own name.
     pub stream_resources: Vec<crate::agent_stream::StreamResource>,
@@ -196,8 +200,13 @@ pub fn serve_live_wallet_gateway_with_options(
         stream_resources,
         operator_token,
     } = options;
-    if webhook_url.is_some() {
+    // The secret signs webhooks and checks the shop's checkout intents (`crate::webhook`).
+    if webhook_url.is_some() || !webhook_secret.is_empty() {
         crate::webhook::check_webhook_secret(&webhook_secret)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
+    if let Some(url) = &webhook_url {
+        crate::webhook::check_webhook_url(url)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
     for (i, res) in stream_resources.iter().enumerate() {
@@ -397,12 +406,8 @@ pub fn serve_live_wallet_gateway_with_options(
                 let inv = query_param(query, "inv")
                     .map(percent_decode)
                     .unwrap_or_default();
-                let min_bits = query_param(query, "min_xcr")
-                    .map(percent_decode)
-                    .and_then(|s| xcr_sdk::parse_decimal_xcr(&s))
-                    .map(|a| a.bits())
-                    .unwrap_or(0);
-                let mut status = gw.checkout_status_json(&inv, min_bits);
+                // The price is the shop's (`invoices`); a `min_xcr` from the page is ignored.
+                let mut status = gw.checkout_status_json(&inv, query);
                 // Receipts (crate::merchant): say whether the customer's receipt arrived.
                 let extra = crate::merchant::receipt_status_fields(
                     gw.unlocked_seed.as_ref().map(|s| s.as_bytes()),
@@ -747,70 +752,63 @@ pub fn serve_live_wallet_gateway_with_options(
                     ),
                 }
             }
-            ("GET", "/api/invoice-uri") => {
-                let amount = parse_amount_or_chips(query, 100);
-                let inv = query_param(query, "invoice")
-                    .map(percent_decode)
-                    .unwrap_or_default();
-                if !inv.is_empty() && inv.len() <= 128 && amount.bits() > 0 {
-                    if gw.issued_invoices.len() >= 8_192 {
-                        gw.issued_invoices.clear();
-                    }
-                    gw.issued_invoices.insert(inv.clone(), amount.bits());
-                }
-                let memo = query_param(query, "memo")
-                    .map(percent_decode)
-                    .unwrap_or_default();
-                // `cover=1`: the shop pays the customer's network fee. Covered payments go to
-                // the shop's public address (in full, never a short prefix), and the link says
-                // where the wallet sends the signed payment.
-                let cover = query_param(query, "cover").is_some_and(|v| v == "1");
-                // `pocket=1`: an exchange's deposit link, paid to its public pocket.
-                let pocket = query_param(query, "pocket").is_some_and(|v| v == "1");
-                let target = if cover || pocket {
-                    Hash32(gw.pocket_addr.0).to_hex()
-                } else {
-                    gw.stealth_meta.to_uri()
-                };
-                let req = PaymentRequestUri::new(target)
-                    .with_amount(amount)
-                    .with_invoice(inv.clone())
-                    .with_memo(memo);
-                let uri = match request_host(&req_text) {
-                    Some(host) if cover => xcr_sdk::checkout::with_fee_cover(
-                        &req.to_uri(),
-                        &format!("http://{host}/api/cover-fee"),
-                    ),
-                    _ => req.to_uri(),
-                };
-                // Receipts (crate::merchant): `receipt=1` asks wallets to post a receipt here,
-                // `tr=1` asks for travel-rule details, `vasp=` names the exchange. A public
-                // pocket has no private address of its own, so the link carries the key.
-                let uri = crate::merchant::add_receipt_params(
-                    uri,
-                    query_param(query, "receipt").is_some_and(|v| v == "1"),
-                    query_param(query, "tr").is_some_and(|v| v == "1"),
-                    &query_param(query, "vasp")
+            ("GET", "/api/invoice-uri") => match gw.open_invoice(surface, query) {
+                Err((st, json)) => (st, "application/json", Cow::Owned(json)),
+                Ok((inv, amount)) => {
+                    let memo = query_param(query, "memo")
                         .map(percent_decode)
-                        .unwrap_or_default(),
-                    request_host(&req_text).as_deref(),
-                    if cover || pocket {
-                        Some(gw.receive_code())
+                        .unwrap_or_default();
+                    // `cover=1`: the shop pays the customer's network fee. Covered payments go to
+                    // the shop's public address (in full, never a short prefix), and the link says
+                    // where the wallet sends the signed payment.
+                    let cover = query_param(query, "cover").is_some_and(|v| v == "1");
+                    // `pocket=1`: an exchange's deposit link, paid to its public pocket.
+                    let pocket = query_param(query, "pocket").is_some_and(|v| v == "1");
+                    let target = if cover || pocket {
+                        Hash32(gw.pocket_addr.0).to_hex()
                     } else {
-                        None
-                    }
-                    .as_deref(),
-                );
-                (
-                    "200 OK",
-                    "application/json",
-                    Cow::Owned(format!(
-                        r#"{{"uri":"{}","invoice":"{}"}}"#,
-                        json_escape(&uri),
-                        json_escape(&inv)
-                    )),
-                )
-            }
+                        gw.stealth_meta.to_uri()
+                    };
+                    let req = PaymentRequestUri::new(target)
+                        .with_amount(amount)
+                        .with_invoice(inv.clone())
+                        .with_memo(memo);
+                    let uri = match request_host(&req_text) {
+                        Some(host) if cover => xcr_sdk::checkout::with_fee_cover(
+                            &req.to_uri(),
+                            &format!("http://{host}/api/cover-fee"),
+                        ),
+                        _ => req.to_uri(),
+                    };
+                    // Receipts (crate::merchant): `receipt=1` asks wallets to post a receipt here,
+                    // `tr=1` asks for travel-rule details, `vasp=` names the exchange. A public
+                    // pocket has no private address of its own, so the link carries the key.
+                    let uri = crate::merchant::add_receipt_params(
+                        uri,
+                        query_param(query, "receipt").is_some_and(|v| v == "1"),
+                        query_param(query, "tr").is_some_and(|v| v == "1"),
+                        &query_param(query, "vasp")
+                            .map(percent_decode)
+                            .unwrap_or_default(),
+                        request_host(&req_text).as_deref(),
+                        if cover || pocket {
+                            Some(gw.receive_code())
+                        } else {
+                            None
+                        }
+                        .as_deref(),
+                    );
+                    (
+                        "200 OK",
+                        "application/json",
+                        Cow::Owned(format!(
+                            r#"{{"uri":"{}","invoice":"{}"}}"#,
+                            json_escape(&uri),
+                            json_escape(&inv)
+                        )),
+                    )
+                }
+            },
             ("GET", "/api/state") => ("200 OK", "application/json", Cow::Owned(gw.state_json())),
             ("GET", "/api/pay-button") => {
                 let to = query_param(query, "to")
@@ -994,8 +992,12 @@ pub fn serve_live_wallet_gateway_with_options(
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let ch = gw.http402_gate.issue_challenge(&resource, price, now);
-                gw.issued_invoices
-                    .insert(ch.challenge_id.clone(), ch.amount.bits());
+                let _ = gw.invoices.register(
+                    &ch.challenge_id,
+                    ch.amount.bits(),
+                    Some(ch.expires_unix),
+                    now,
+                );
                 extra_hdrs = Cow::Owned(format!(
                     "{}WWW-Authenticate: {}\r\n",
                     http_guard::response_headers(surface, kind),

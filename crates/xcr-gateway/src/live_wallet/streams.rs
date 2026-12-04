@@ -10,7 +10,6 @@ use xcr_sdk::EncryptedActivityLog;
 use super::LiveWalletGateway;
 use crate::agent_stream::{StreamChallenge, StreamHub, StreamOpenRequest, VoucherError, now_unix};
 use crate::json_escape;
-use crate::webhook::dispatch_signed_webhook;
 
 const NO_STREAMS: (&str, &str) = (
     "404 Not Found",
@@ -61,6 +60,7 @@ impl LiveWalletGateway {
             return;
         };
         let history = self.sidecar_path("history");
+        let mut income = Vec::new();
         hub.drain_income(|paid| {
             let from = format!("channel {}", &paid.channel_id.to_hex()[..12]);
             let memo = format!("stream {}", paid.resource);
@@ -72,13 +72,11 @@ impl LiveWalletGateway {
                 from.as_str(),
                 memo.as_str(),
             );
-            if let Some(url) = self.webhook_url.clone() {
-                let (secret, amount) = (self.webhook_secret.clone(), paid.amount);
-                std::thread::spawn(move || {
-                    let _ = dispatch_signed_webhook(&url, &secret, amount, &from, &memo);
-                });
-            }
+            income.push((paid.amount, from, memo));
         });
+        for (amount, from, memo) in income {
+            self.notify_webhook(amount, from, memo, false);
+        }
     }
 
     /// `GET /api/402/stream/challenge?resource=NAME`.

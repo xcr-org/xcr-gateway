@@ -514,7 +514,7 @@ fn shop_endpoints_stay_open_to_every_site() {
     let (addr, wallet_addr, dir) = start_shop("shop");
     for path in [
         "/embed/xcr-checkout.js",
-        "/api/invoice-uri?amount=4.95&invoice=WEB-1&memo=Coffee",
+        "/api/invoice-uri?amount=4.95&memo=Coffee",
         "/api/qr.svg?data=hello",
         "/api/pay-button?amount=5.00&label=Coffee",
         "/api/receipt-key",
