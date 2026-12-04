@@ -21,7 +21,7 @@ use xcr_consensus::{
 };
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, is_public_ip, rpc_call};
 use xcr_sdk::{QrCode, format_pay_button_json};
-use xcr_types::Amount;
+use xcr_types::{Amount, Hash32};
 use xcr_zk::{StateInclusionProof, StateLeaf};
 
 use crate::jsonrpc::handle_jsonrpc_post;
@@ -36,7 +36,17 @@ struct NodeSample {
     circulating_supply: Amount,
     total_burned: Amount,
     finalized_tx_count: u64,
-    state_root: String,
+    /// `None` while the node is offline. Kept as a hash, never as text a peer sent.
+    state_root: Option<Hash32>,
+}
+
+/// True if `s`, a name or id a peer sent, is safe to pass on as it is: 1 to 140 letters,
+/// digits and `_ @ . -`, which covers every address, transaction id and handle and cannot be
+/// markup, a quote or a control character wherever the answer ends up.
+fn is_plain_id(s: &str) -> bool {
+    (1..=140).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_@.-".contains(&b))
 }
 
 fn probe_single_node(ep: SocketAddr) -> NodeSample {
@@ -59,7 +69,7 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
             circulating_supply,
             total_burned,
             finalized_tx_count,
-            state_root: state_root.to_string(),
+            state_root: Some(state_root),
         };
     }
 
@@ -78,7 +88,7 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
             circulating_supply,
             total_burned,
             finalized_tx_count,
-            state_root: state_root.to_string(),
+            state_root: Some(state_root),
         },
         _ => NodeSample {
             endpoint: ep,
@@ -87,7 +97,7 @@ fn probe_single_node(ep: SocketAddr) -> NodeSample {
             circulating_supply: Amount::ZERO,
             total_burned: Amount::ZERO,
             finalized_tx_count: 0,
-            state_root: String::from("offline"),
+            state_root: None,
         },
     }
 }
@@ -173,11 +183,20 @@ pub fn explorer_snapshot_json_for_network(
 
 fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) -> String {
     let samples = sample_live_mesh(seeds);
-
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    explorer_json_from(&samples, network, now_unix)
+}
+
+/// The snapshot for what the probed nodes answered.
+///
+/// Everything in it that comes from a peer is a number, an amount or a hash, each read into
+/// its own type and written out again by this function: no text a peer sent is copied into the
+/// snapshot. The scheduled job that publishes it (`.github/workflows/explorer.yml`) checks the
+/// file once more before it goes anywhere.
+fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix: u64) -> String {
     let countdown_secs =
         match VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None) {
             GenesisStandbyStatus::StandbyCountdown {
@@ -202,7 +221,8 @@ fn build_explorer_json(seeds: &[(String, SocketAddr)], network: NetworkProfile) 
                 top.circulating_supply.format_symbolic(),
                 top.total_burned.format_symbolic(),
                 top.finalized_tx_count,
-                top.state_root.clone(),
+                top.state_root
+                    .map_or_else(|| String::from("offline"), |root| root.to_string()),
                 synced,
             )
         } else {
@@ -285,6 +305,11 @@ fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
         return r#"{"found":false,"error":"not found in active Pocket ledger or finalized tx set"}"#
             .to_owned();
     };
+    // The one piece of free text in a node's answer.
+    if !is_plain_id(&target_hex) {
+        return r#"{"found":false,"error":"the node's answer was not a plain address or id"}"#
+            .to_owned();
+    }
 
     if kind == 1 {
         let merkle_verified =
@@ -437,6 +462,7 @@ pub fn serve_explorer_for_network(
                             },
                             Duration::from_millis(800),
                         ) && kind != 0
+                            && is_plain_id(&target_hex)
                         {
                             if kind == 2 || balance >= min_amt {
                                 paid_json = Cow::Owned(format!(
@@ -742,5 +768,83 @@ mod tests {
         );
         assert!(snap.contains(r#""network":"xcr-mainnet-2027""#), "{snap}");
         assert!(!snap.contains(r#""validators""#), "{snap}");
+    }
+
+    #[test]
+    fn the_snapshot_holds_only_numbers_amounts_and_hashes() {
+        let sample = |online, epoch, root: Option<[u8; 32]>| NodeSample {
+            endpoint: "203.0.113.7:9501".parse().unwrap(),
+            online,
+            epoch,
+            circulating_supply: Amount::from_bits(u64::MAX),
+            total_burned: Amount::from_bits(75),
+            finalized_tx_count: u64::MAX,
+            state_root: root.map(Hash32),
+        };
+        let cases = [
+            vec![],
+            vec![sample(false, 0, None)],
+            vec![
+                sample(true, u64::MAX, Some([0xab; 32])),
+                sample(true, 3, Some([0x3c; 32])),
+            ],
+            vec![sample(true, 9, None)],
+        ];
+        for samples in &cases {
+            for network in [NetworkProfile::TestnetBeta, NetworkProfile::Mainnet] {
+                let json = explorer_json_from(samples, network, 1_800_000_000);
+                // The same rule the publishing job applies: a small flat object whose text is
+                // letters, digits, spaces, the Credits sign and `. , : + _ -`.
+                assert!(json.len() <= 8_192, "{json}");
+                assert!(json.starts_with('{') && json.ends_with('}'), "{json}");
+                assert!(
+                    json[1..json.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || " \u{2200}.,:+_-\"".contains(c)),
+                    "{json}"
+                );
+                assert!(!json.contains("203.0.113.7"), "no node address: {json}");
+                let root = json
+                    .split(r#""canonical_state_root":""#)
+                    .nth(1)
+                    .and_then(|r| r.split('"').next())
+                    .unwrap();
+                assert!(
+                    root == "offline"
+                        || (root.len() == 64 && root.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "{root}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_from_a_peer_is_passed_on_only_if_it_is_plain() {
+        for ok in [
+            "xcr1_0123456789abcdef",
+            &"ab".repeat(32),
+            "@treasury.xcr",
+            "shop-7.xcr",
+            &"a".repeat(140),
+        ] {
+            assert!(is_plain_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            &"a".repeat(141),
+            "<script>alert(1)</script>",
+            "a\"b",
+            "a'b",
+            "a&b",
+            "a b",
+            "a\nb",
+            "a\\b",
+            "a/b",
+            "caf\u{e9}",
+            "a\u{2028}b",
+            "a\0b",
+        ] {
+            assert!(!is_plain_id(bad), "{bad:?}");
+        }
     }
 }
