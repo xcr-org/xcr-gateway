@@ -62,7 +62,7 @@
 //! handled.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -476,14 +476,124 @@ impl WebhookTarget<'_> {
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
     }
+
+    /// The one address an `https://` webhook is delivered to, looked up here, once per
+    /// delivery, and handed to `curl` (`--resolve`) so that `curl` does not look the name up
+    /// again. Otherwise the name's DNS could answer this check with a public address and
+    /// `curl` a moment later with `127.0.0.1` or a cloud metadata address ("DNS rebinding").
+    ///
+    /// - A host written as an IP address is the one the operator chose: any address that can
+    ///   be connected to, except link-local ones (`169.254.0.0/16`, where cloud metadata
+    ///   services answer, and `fe80::/10`).
+    /// - `localhost` is this computer only.
+    /// - Any other name must resolve to a public address ([`is_public_address`]); private,
+    ///   loopback and other special addresses it resolves to are never used. A shop server on
+    ///   a private network is named by its IP address in the URL.
+    ///
+    /// An IPv4 address is preferred, as older `curl` builds read only that form in `--resolve`.
+    fn pinned_address(&self) -> io::Result<IpAddr> {
+        let refuse = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
+        if let Ok(ip) = self.host.parse::<IpAddr>() {
+            let ip = ip.to_canonical();
+            return if is_link_local(ip) || ip.is_unspecified() || ip.is_multicast() {
+                Err(refuse(format!(
+                    "the webhook address {ip} is not one a webhook may be sent to"
+                )))
+            } else {
+                Ok(ip)
+            };
+        }
+        let found = (self.host, self.port).to_socket_addrs()?.map(|a| a.ip());
+        choose_webhook_address(found, self.is_loopback()).ok_or_else(|| {
+            refuse(format!(
+                "the webhook host {} resolves to no public address; to deliver to a private network, write the server's IP address in the URL",
+                self.host
+            ))
+        })
+    }
+}
+
+/// Of the addresses a webhook's host name resolved to, the one to deliver to: for `localhost`
+/// a loopback one, for any other name a public one ([`is_public_address`]), an IPv4 address
+/// first. `None` if there is none.
+fn choose_webhook_address(
+    found: impl IntoIterator<Item = IpAddr>,
+    localhost: bool,
+) -> Option<IpAddr> {
+    let allowed: Vec<IpAddr> = found
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| {
+            if localhost {
+                ip.is_loopback()
+            } else {
+                is_public_address(*ip)
+            }
+        })
+        .collect();
+    allowed
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| allowed.first())
+        .copied()
+}
+
+/// `169.254.0.0/16` or `fe80::/10`.
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// Whether `ip` is a public unicast address: not loopback, private, shared (carrier NAT),
+/// link-local, unique-local, documentation, benchmarking, reserved, multicast or unspecified,
+/// and not one of those written as an IPv4-mapped IPv6 address.
+pub(crate) fn is_public_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x0064 && s[1] == 0xff9b)
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] & 0xe000) != 0x2000)
+        }
+    }
 }
 
 /// Reads a webhook URL: `https://` (or `http://`), a host and an optional port, and an
 /// optional path. No spaces, control characters, user names or fragments.
 fn parse_webhook_url(url: &str) -> Result<WebhookTarget<'_>, String> {
-    if url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    if url.bytes().any(|b| b <= b' ' || b >= 0x7f) {
         return Err(String::from(
-            "the webhook URL must not contain spaces or control characters",
+            "the webhook URL must not contain spaces, control characters or non-ASCII characters (percent-encode them)",
+        ));
+    }
+    // Characters `curl` could read as a pattern (`{a,b}`, `[1-9]`) or that have no place in a
+    // URL. Square brackets are allowed only around an IPv6 address, checked below.
+    if url.contains(['{', '}', '\\', '"', '<', '>', '^', '`', '|']) {
+        return Err(String::from(
+            "the webhook URL must not contain any of { } \\ \" < > ^ ` | (percent-encode them)",
         ));
     }
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -528,6 +638,11 @@ fn parse_webhook_url(url: &str) -> Result<WebhookTarget<'_>, String> {
     if host.is_empty() {
         return Err(String::from("the webhook URL has no host"));
     }
+    if host.contains(['[', ']']) || path.contains(['[', ']']) {
+        return Err(String::from(
+            "the webhook URL may use [ ] only around an IPv6 address (percent-encode them elsewhere)",
+        ));
+    }
     let port = match port {
         None => {
             if https {
@@ -565,6 +680,14 @@ fn parse_webhook_url(url: &str) -> Result<WebhookTarget<'_>, String> {
 /// system's `curl` (TLS 1.2 or later, certificates checked), so it must be installed.
 pub fn check_webhook_url(url: &str) -> Result<(), String> {
     let target = parse_webhook_url(url.trim())?;
+    if let Ok(ip) = target.host.parse::<IpAddr>() {
+        let ip = ip.to_canonical();
+        if is_link_local(ip) || ip.is_unspecified() || ip.is_multicast() {
+            return Err(format!(
+                "the webhook address {ip} is not one a webhook may be sent to (link-local addresses such as 169.254.169.254 belong to cloud metadata services)"
+            ));
+        }
+    }
     if !target.https {
         if target.is_loopback() {
             return Ok(());
@@ -681,7 +804,7 @@ fn deliver(webhook_url: &str, sig: &str, body: &str) -> io::Result<u16> {
     let target =
         parse_webhook_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if target.https {
-        return deliver_https(url, sig, body);
+        return deliver_https(url, &target, sig, body);
     }
     // Plain HTTP goes to this computer only, whatever `localhost` resolves to.
     let sock_addr: SocketAddr = (target.host, target.port)
@@ -724,33 +847,88 @@ fn curl_config_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Posts over HTTPS with the system's `curl` (TLS 1.2 or later, certificates checked, no
-/// redirects followed). The URL, the signature and the body go in through `curl`'s config on
-/// standard input, never on its command line, where other users of the computer could read them.
-fn deliver_https(url: &str, sig: &str, body: &str) -> io::Result<u16> {
-    let config = format!(
-        "url = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = {}\ndata-binary = {}\n",
+/// Whether `curl` would send this request through a proxy named in its environment. The proxy
+/// then looks the name up, so the address cannot be pinned (see [`deliver_https`]).
+fn curl_proxy_configured() -> bool {
+    ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+}
+
+/// The `curl` config for one HTTPS delivery: the URL, where to connect (`resolve`), the headers
+/// and the body. It goes to `curl` on standard input, never on its command line, where other
+/// users of the computer could read it; so nothing in it can become a command-line option.
+fn curl_https_config(
+    url: &str,
+    target: &WebhookTarget<'_>,
+    pinned: Option<IpAddr>,
+    sig: &str,
+    body: &str,
+) -> String {
+    let resolve = pinned.map_or_else(String::new, |ip| {
+        let addr = match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        format!(
+            "resolve = {}\n",
+            curl_config_string(&format!("{}:{}:{addr}", target.host, target.port))
+        )
+    });
+    format!(
+        "url = {}\n{resolve}request = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = {}\ndata-binary = {}\n",
         curl_config_string(url),
         curl_config_string(&format!("{WEBHOOK_SIGNATURE_HEADER}: {sig}")),
         curl_config_string(body),
-    );
+    )
+}
+
+/// The `curl` command line for an HTTPS delivery. `-q` comes first so no `.curlrc` is read;
+/// `--globoff` keeps `{}` and `[]` literal; only `https` is spoken, redirects are never
+/// followed, and everything else comes from the config on standard input.
+fn curl_https_args() -> [&'static str; 22] {
+    [
+        "-q",
+        "--config",
+        "-",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "0",
+        "--tlsv1.2",
+        "--silent",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "10",
+        "--max-filesize",
+        "65536",
+        "--output",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+        "--write-out",
+        "%{http_code} %{remote_ip}",
+    ]
+}
+
+/// Posts over HTTPS with the system's `curl` (TLS 1.2 or later, certificates checked, no
+/// redirects followed), to the address [`WebhookTarget::pinned_address`] chose: `curl` is told
+/// it (`--resolve`) and the address it connected to is checked afterwards.
+///
+/// When a proxy is set for `curl` in the environment (`HTTPS_PROXY`, `ALL_PROXY`), the
+/// operator has chosen to send traffic through it: the proxy looks the name up, so it is the
+/// proxy's job to refuse private addresses.
+fn deliver_https(url: &str, target: &WebhookTarget<'_>, sig: &str, body: &str) -> io::Result<u16> {
+    let pinned = if curl_proxy_configured() {
+        None
+    } else {
+        Some(target.pinned_address()?)
+    };
+    let config = curl_https_config(url, target, pinned, sig, body);
     let mut child = Command::new("curl")
-        .args([
-            "--config",
-            "-",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--silent",
-            "--max-time",
-            "10",
-            "--max-filesize",
-            "65536",
-            "--output",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-            "--write-out",
-            "%{http_code}",
-        ])
+        .args(curl_https_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -765,12 +943,32 @@ fn deliver_https(url: &str, sig: &str, body: &str) -> io::Result<u16> {
         stdin.write_all(config.as_bytes())?;
     }
     let out = child.wait_with_output()?;
-    String::from_utf8_lossy(&out.stdout)
+    let written = String::from_utf8_lossy(&out.stdout);
+    let (code, remote) = written
         .trim()
+        .split_once(' ')
+        .unwrap_or((written.trim(), ""));
+    let code = code
         .parse::<u16>()
         .ok()
         .filter(|c| *c != 0)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "webhook delivery failed"))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::ConnectionRefused, "webhook delivery failed")
+        })?;
+    if let Some(ip) = pinned
+        && remote
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .map(|r| r.to_canonical())
+            .ok()
+            != Some(ip)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("curl connected to {remote}, not the checked address {ip}"),
+        ));
+    }
+    Ok(code)
 }
 
 /// The longest a checkout intent may be valid for: 30 days.
@@ -846,7 +1044,7 @@ impl CheckoutIntent {
     pub fn verify(&self, secret: &str, now_unix: u64) -> Result<(), &'static str> {
         if secret.is_empty() {
             return Err(
-                "this shop has no checkout secret (--webhook-secret or XCR_WEBHOOK_SECRET), so it cannot take checkout intents",
+                "this shop has no checkout secret (--webhook-secret-file or XCR_WEBHOOK_SECRET), so it cannot take checkout intents",
             );
         }
         if self.invoice.len() < 4
@@ -1211,6 +1409,143 @@ mod tests {
             curl_config_string(r#"{"a":"b\"c"}"#),
             r#""{\"a\":\"b\\\"c\"}""#
         );
+    }
+
+    /// `curl` gets nothing it could read as an option or a pattern, reads no `.curlrc`, and is
+    /// told the one address it may connect to.
+    #[test]
+    fn https_webhooks_are_pinned_to_a_checked_address() {
+        for bad in [
+            "https://example.com/{a,b}",
+            "https://example.com/[1-9]",
+            "https://example.com/a\\b",
+            "https://example.com/\"x",
+            "https://example.com/caf\u{e9}",
+            "https://ex[ample.com/",
+            "https://169.254.169.254/latest",
+            "https://[fe80::1]/hook",
+            "https://0.0.0.0/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+        ] {
+            assert!(check_webhook_url(bad).is_err(), "{bad}");
+        }
+        let t = parse_webhook_url("https://[2001:db8::1]:8443/h?x=%5B1%5D").unwrap();
+        assert_eq!((t.host, t.port), ("2001:db8::1", 8443));
+
+        // A name never leads to a private, loopback or link-local address, however its DNS
+        // answers; an IPv4 address is preferred.
+        let ips = |v: &[&str]| -> Vec<IpAddr> { v.iter().map(|s| s.parse().unwrap()).collect() };
+        assert_eq!(
+            choose_webhook_address(ips(&["127.0.0.1", "10.0.0.1", "169.254.169.254"]), false),
+            None
+        );
+        assert_eq!(
+            choose_webhook_address(
+                ips(&["2606:4700::1", "192.168.0.9", "93.184.215.14"]),
+                false
+            ),
+            Some("93.184.215.14".parse().unwrap())
+        );
+        assert_eq!(
+            choose_webhook_address(ips(&["::ffff:10.1.2.3", "2606:4700::1"]), false),
+            Some("2606:4700::1".parse().unwrap())
+        );
+        assert_eq!(
+            choose_webhook_address(ips(&["93.184.215.14", "::1"]), true),
+            Some("::1".parse().unwrap())
+        );
+        for private in [
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "2001:db8::1",
+            "64:ff9b::a00:1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!is_public_address(private.parse().unwrap()), "{private}");
+        }
+        for public in [
+            "1.1.1.1",
+            "93.184.215.14",
+            "2606:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(is_public_address(public.parse().unwrap()), "{public}");
+        }
+        // An address the operator wrote is used as written (a shop server on a private
+        // network), except a link-local one.
+        let t = parse_webhook_url("https://10.0.0.5:8443/h").unwrap();
+        assert_eq!(
+            t.pinned_address().unwrap(),
+            "10.0.0.5".parse::<IpAddr>().unwrap()
+        );
+        let t = parse_webhook_url("https://169.254.169.254/h").unwrap();
+        assert!(t.pinned_address().is_err());
+
+        let args = curl_https_args();
+        assert_eq!(args[0], "-q");
+        for flag in ["--globoff", "--max-redirs", "--proto-redir", "--config"] {
+            assert!(args.contains(&flag), "{flag}");
+        }
+        let t = parse_webhook_url("https://shop.example:8443/hook").unwrap();
+        let config = curl_https_config(
+            "https://shop.example:8443/hook",
+            &t,
+            Some("2606:4700::1".parse().unwrap()),
+            "t=1,v1=00",
+            "{}",
+        );
+        assert!(
+            config.contains("resolve = \"shop.example:8443:[2606:4700::1]\"\n"),
+            "{config}"
+        );
+        let config = curl_https_config("https://shop.example/", &t, None, "s", "{}");
+        assert!(!config.contains("resolve"));
+    }
+
+    /// The pinned address is where `curl` connects, whatever the name would resolve to.
+    #[test]
+    fn curl_connects_to_the_pinned_address() {
+        if curl_proxy_configured()
+            || Command::new("curl")
+                .arg("--version")
+                .stdout(Stdio::null())
+                .status()
+                .map_or(true, |s| !s.success())
+        {
+            eprintln!("skipped: no curl, or a proxy is set for it");
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 5];
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = s.read_exact(&mut hello);
+            // A TLS handshake record: curl spoke TLS to the address it was given.
+            hello[0]
+        });
+        let url = format!("https://localhost:{port}/hook");
+        // No certificate here, so the delivery itself fails; what matters is where it went.
+        assert!(send_signed_webhook(&url, "a-long-test-secret-0123456789", "{}").is_err());
+        assert_eq!(seen.join().unwrap(), 0x16);
     }
 
     #[test]
