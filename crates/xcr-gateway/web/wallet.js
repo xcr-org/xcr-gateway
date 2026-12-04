@@ -59,7 +59,7 @@
       document.getElementById('burnPill').textContent = `Burned: ${r.total_burned}`;
       const lp = document.getElementById('lockPill');
       if (r.locked) {
-        lp.textContent = '🔒 Locked (XCRENC03)';
+        lp.textContent = '🔒 Locked (encrypted)';
         lp.style.color = 'var(--gold)';
       } else {
         lp.textContent = r.encrypted_on_disk ? '🔓 Encrypted & Unlocked' : '🔓 Unlocked';

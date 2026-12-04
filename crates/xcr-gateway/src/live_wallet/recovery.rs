@@ -35,18 +35,20 @@
 //! Backing up and restoring the wallet seed: recovery words, Shamir shares, and rewriting the
 //! wallet file without dropping its encryption.
 
-use std::fs;
 use std::time::Instant;
+use std::{fs, io};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::domain_hash;
 use xcr_sdk::{
     ShamirShare, ZeroizingSeed, combine_secret_shamir, decode_mnemonic_24, encode_mnemonic_24,
-    encrypt_wallet_seed, is_encrypted_wallet_bytes, open_wallet_bytes, split_secret_shamir,
+    is_encrypted_wallet_bytes, open_wallet_bytes, split_secret_shamir,
 };
 
 use super::LiveWalletGateway;
-use super::session::write_plain_seed_file;
+use super::session::{
+    back_up_replaced_wallet, seal_wallet, write_plain_seed_file, write_wallet_file,
+};
 use crate::json_escape;
 
 impl LiveWalletGateway {
@@ -69,18 +71,28 @@ impl LiveWalletGateway {
             ));
         }
         let existing_encrypted = self.is_wallet_encrypted_on_disk();
+        let fail = |status: &'static str, e: io::Error| {
+            (
+                status,
+                format!(
+                    r#"{{"recovered":false,"ok":false,"error":"{}"}}"#,
+                    json_escape(&e.to_string())
+                ),
+            )
+        };
+        // Recovering a different wallet over this one keeps the old file beside it.
+        let same_wallet = self
+            .unlocked_seed
+            .as_ref()
+            .is_some_and(|s| xcr_crypto::ct_eq_slice(s.master(), seed));
+        let will_write = password.is_some_and(|p| !p.is_empty()) || !existing_encrypted;
+        if !same_wallet && will_write && self.wallet_path.exists() {
+            back_up_replaced_wallet(&self.wallet_path)
+                .map_err(|e| fail("500 Internal Server Error", e))?;
+        }
         if let Some(pw) = password.filter(|p| !p.is_empty()) {
-            let sealed =
-                encrypt_wallet_seed(seed, pw, xcr_crypto::os_random_16(), 1).map_err(|e| {
-                    (
-                        "400 Bad Request",
-                        format!(
-                            r#"{{"recovered":false,"ok":false,"error":"{}"}}"#,
-                            json_escape(&e.to_string())
-                        ),
-                    )
-                })?;
-            fs::write(&self.wallet_path, sealed).map_err(|e| {
+            let sealed = seal_wallet(seed, pw).map_err(|e| fail("400 Bad Request", e))?;
+            write_wallet_file(&self.wallet_path, &sealed).map_err(|e| {
                 (
                     "500 Internal Server Error",
                     format!(
@@ -380,6 +392,78 @@ impl LiveWalletGateway {
                     json_escape(&e.to_string())
                 ),
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr-gw-recover-{tag}-{}-{}",
+            std::process::id(),
+            &xcr_types::Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open(path: &std::path::Path, pass: Option<&str>) -> LiveWalletGateway {
+        let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        LiveWalletGateway::open(path, pass, node, "test".into(), NetworkProfile::LocalDevnet)
+            .unwrap()
+    }
+
+    fn backups(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".replaced-"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Recovering a different wallet over the gateway's wallet file keeps the old file beside
+    /// it, byte for byte; recovering the same wallet again makes no backup. Every file is
+    /// written whole (temporary file and rename) and readable by the owner only.
+    #[test]
+    fn recovering_another_wallet_keeps_the_old_file() {
+        for pass in [None, Some("a long passphrase")] {
+            let dir = scratch(if pass.is_some() { "sealed" } else { "plain" });
+            let path = dir.join("shop.wallet");
+            let mut gw = open(&path, pass);
+            let original = fs::read(&path).unwrap();
+            assert_eq!(
+                is_encrypted_wallet_bytes(&original),
+                pass.is_some(),
+                "a new wallet is sealed when a passphrase is given"
+            );
+            let same = encode_mnemonic_24(gw.unlocked_seed.as_ref().unwrap().master());
+            let (status, _) = gw.handle_recover(&same, pass);
+            assert_eq!(status, "200 OK");
+            assert!(backups(&dir).is_empty(), "the same wallet needs no backup");
+
+            // Re-sealing the same wallet picks a new salt, so compare with the file as it is now.
+            let original = fs::read(&path).unwrap();
+            let other = encode_mnemonic_24(&xcr_sdk::new_master_seed());
+            let (status, body) = gw.handle_recover(&other, pass);
+            assert_eq!(status, "200 OK", "{body}");
+            let kept = backups(&dir);
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert_eq!(fs::read(&kept[0]).unwrap(), original);
+            #[cfg(unix)]
+            for p in [&path, &kept[0]] {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{}", p.display());
+            }
+            assert_ne!(fs::read(&path).unwrap(), original);
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

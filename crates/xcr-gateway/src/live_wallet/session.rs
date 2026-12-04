@@ -45,8 +45,8 @@ use xcr_consensus::NetworkProfile;
 use xcr_crypto::{StealthKeypair, domain_hash};
 use xcr_net::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_sdk::{
-    KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, encrypt_wallet_seed,
-    is_encrypted_wallet_bytes, open_wallet_bytes,
+    KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed, is_encrypted_wallet_bytes,
+    open_wallet_bytes, seal_paired_wallet,
 };
 use xcr_types::{Address, Amount, Hash32, VaultState};
 use xcr_zk::{AssociationTree, BlindedCommitment};
@@ -133,11 +133,7 @@ impl LiveWalletGateway {
             }
             let seed = xcr_sdk::new_master_seed();
             let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
-                // Independent random salt: the salt is stored in clear, so it must never be seed bytes.
-                let salt = xcr_crypto::os_random_16();
-                let sealed = encrypt_wallet_seed(&seed, pw, salt, 1)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-                fs::write(wallet_path, sealed)?;
+                write_wallet_file(wallet_path, &seal_wallet(&seed, pw)?)?;
                 true
             } else {
                 write_plain_seed_file(wallet_path, &seed)?;
@@ -291,11 +287,10 @@ impl LiveWalletGateway {
             );
         }
         if let Some(ref current_seed) = self.unlocked_seed {
-            // Encrypt wallet on disk with `XCRENC03` (`16 MiB` memory-hard KDF)!
-            let salt = xcr_crypto::os_random_16();
-            match encrypt_wallet_seed(current_seed.master(), password, salt, 1) {
+            // The same two-slot file `xcr-cli` and the apps write.
+            match seal_wallet(current_seed.master(), password) {
                 Ok(sealed) => {
-                    if let Err(e) = fs::write(&self.wallet_path, sealed) {
+                    if let Err(e) = write_wallet_file(&self.wallet_path, &sealed) {
                         return (
                             "500 Internal Server Error",
                             format!(
@@ -307,7 +302,7 @@ impl LiveWalletGateway {
                     self.encrypted_on_disk = true;
                     (
                         "200 OK",
-                        r#"{"ok":true,"message":"✓ Wallet encrypted at rest with XCRENC03 16 MiB memory-hard KDF"}"#
+                        r#"{"ok":true,"message":"✓ Wallet encrypted at rest with the memory-hard two-slot keystore"}"#
                             .to_owned(),
                     )
                 }
@@ -383,5 +378,47 @@ pub(super) fn write_plain_seed_file(path: &Path, seed: &[u8; 32]) -> io::Result<
     let mut out = Vec::with_capacity(40);
     out.extend_from_slice(&PLAIN_WALLET_MAGIC);
     out.extend_from_slice(seed);
-    fs::write(path, out)
+    let written = write_wallet_file(path, &out);
+    xcr_crypto::zeroize_bytes(&mut out);
+    written
+}
+
+/// Seals `seed` under `passphrase` as the two-slot wallet file `xcr-cli` and the apps write
+/// (`xcr_sdk::seal_paired_wallet`: the newest format the pinned xcr-core writes).
+pub(super) fn seal_wallet(seed: &[u8; 32], passphrase: &str) -> io::Result<Vec<u8>> {
+    seal_paired_wallet(seed, passphrase)
+        .map(|file| file.to_vec())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+}
+
+/// Writes a wallet file so that a crash never leaves half of one and no other user can read
+/// it: an owner-only temporary file, `fsync`, then a rename over `path`
+/// (`operator::write_owner_only`).
+pub(super) fn write_wallet_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::operator::write_owner_only(path, bytes)
+}
+
+/// Before a recovery replaces the wallet file at `path` with a different wallet, copies the
+/// file that is there to `<path>.replaced-<unix time>.bak` (owner-only), so a wallet whose
+/// recovery words were never written down is not lost by recovering another one over it.
+/// Returns the backup's path, if one was made.
+pub(super) fn back_up_replaced_wallet(path: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    let Ok(old) = fs::read(path) else {
+        return Ok(None);
+    };
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".replaced-{secs}.bak"));
+    let backup = std::path::PathBuf::from(name);
+    if backup.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", backup.display()),
+        ));
+    }
+    write_wallet_file(&backup, &old)?;
+    Ok(Some(backup))
 }
