@@ -19,6 +19,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Commits that Claude or another AI agent makes for the maintainer name the maintainer as
+  # author and the agent as a Co-Authored-By trailer (CONTRIBUTING.md, "Commits made with an AI
+  # agent"). This fails if a pushed or proposed commit is authored by an agent's own identity.
+  commit-authors:
+    name: Commit authors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: No commit is authored by an AI agent identity
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ -n "$BASE" ]; then
+            range="$BASE..$HEAD_SHA"
+          elif [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$HEAD_SHA"
+          else
+            range="--no-walk $HEAD_SHA"
+          fi
+          bad=$(git log --format='%h %an <%ae> %s' --author='noreply@anthropic\.com' $range)
+          if [ -n "$bad" ]; then
+            echo "These commits are authored by an AI agent identity. Author them as the maintainer"
+            echo "and keep the agent as a Co-Authored-By trailer (CONTRIBUTING.md):"
+            echo "$bad"
+            exit 1
+          fi
+          echo "Every commit in $range has a human author."
+
   verify:
     name: Build, Lint & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

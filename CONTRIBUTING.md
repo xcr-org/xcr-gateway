@@ -25,6 +25,20 @@ The whole Credits project follows one process, written down in `xcr-core`:
   format belongs in `xcr-core`, and starts as an improvement proposal there
   ([docs/proposals/](https://github.com/xcr-org/xcr-core/tree/main/docs/proposals)).
 
+## Commits made with an AI agent
+
+Some maintainer work is done with Claude or another AI agent. Those commits name the maintainer
+who asked for the work as the author and credit the agent with a `Co-Authored-By:` trailer, so
+the history shows who is responsible for each change. Set it once in the clone the agent works in:
+
+```sh
+git config author.name  "Your Name"
+git config author.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
+```
+
+The committer stays the agent's own identity, so its signing key still verifies the commit. The
+`Commit authors` CI job fails if a commit is authored by an agent identity.
+
 ## Licence of your contribution
 
 By opening a pull request or otherwise contributing, you agree that your contribution is licensed
