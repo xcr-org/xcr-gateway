@@ -98,7 +98,7 @@ impl LiveWalletGateway {
                     scanned_non_mine: HashSet::new(),
                     last_stealth_sweep: None,
                     last_sweep_failed: false,
-                    webhook_url: None,
+                    webhook: None,
                     webhook_secret: String::new(),
                     unlock_limiter: UnlockRateLimiter::default(),
                     invoices: super::invoices::Invoices::default(),
@@ -251,7 +251,7 @@ impl LiveWalletGateway {
             scanned_non_mine: HashSet::new(),
             last_stealth_sweep: None,
             last_sweep_failed: false,
-            webhook_url: None,
+            webhook: None,
             webhook_secret: String::new(),
             unlock_limiter: UnlockRateLimiter::default(),
             invoices: super::invoices::Invoices::default(),
@@ -334,7 +334,7 @@ impl LiveWalletGateway {
                     ) {
                         Ok(mut reloaded) => {
                             self.unlock_limiter.record_success(peer_ip);
-                            reloaded.webhook_url = self.webhook_url.clone();
+                            reloaded.webhook = self.webhook.clone();
                             reloaded.webhook_secret = self.webhook_secret.clone();
                             // The shop's open invoices outlive a lock and unlock.
                             reloaded.invoices = std::mem::take(&mut self.invoices);

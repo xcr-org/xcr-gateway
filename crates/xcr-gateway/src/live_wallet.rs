@@ -107,7 +107,8 @@ struct LiveWalletGateway {
     last_stealth_sweep: Option<Instant>,
     /// The last sweep found no node to ask (`stealth::STEALTH_SWEEP_RETRY`).
     last_sweep_failed: bool,
-    webhook_url: Option<String>,
+    /// The shop's webhook deliveries (`--webhook`), if it has a webhook URL.
+    webhook: Option<crate::webhook::outbox::WebhookOutbox>,
     webhook_secret: String,
     unlock_limiter: UnlockRateLimiter,
     /// The shop's open invoices and their prices (`invoices`).
@@ -265,7 +266,18 @@ pub fn serve_live_wallet_gateway_with_options(
         network_label,
         network,
     )?;
-    gw.webhook_url = webhook_url;
+    gw.webhook = match webhook_url {
+        Some(url) => Some(crate::webhook::outbox::WebhookOutbox::start(
+            &url,
+            &webhook_secret,
+            Some(xcr_cli::sidecar_path_for_network(
+                wallet_path,
+                network,
+                "webhooks",
+            )),
+        )?),
+        None => None,
+    };
     gw.webhook_secret = webhook_secret;
     gw.stream_resources = stream_resources;
     let rendered_wallet_html = gw.rendered_wallet_html.clone();

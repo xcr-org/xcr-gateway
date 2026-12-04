@@ -141,7 +141,7 @@ impl LiveWalletGateway {
             self.rendered_wallet_html.clone(),
         ) {
             Ok(mut reloaded) => {
-                reloaded.webhook_url = self.webhook_url.clone();
+                reloaded.webhook = self.webhook.clone();
                 reloaded.webhook_secret = self.webhook_secret.clone();
                 reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
                 *self = reloaded;
@@ -352,7 +352,7 @@ impl LiveWalletGateway {
                     self.rendered_wallet_html.clone(),
                 ) {
                     Ok(mut reloaded) => {
-                        reloaded.webhook_url = self.webhook_url.clone();
+                        reloaded.webhook = self.webhook.clone();
                         reloaded.webhook_secret = self.webhook_secret.clone();
                         reloaded.unlock_limiter = std::mem::take(&mut self.unlock_limiter);
                         *self = reloaded;

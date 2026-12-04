@@ -47,12 +47,19 @@
 //! ([`CheckoutIntent::verify`]), never changes an invoice it already has, and
 //! `GET /api/checkout-status` compares what was paid with the intent's price.
 //!
-//! When a payment settles, the gateway `POST`s a JSON event ([`payment_event_json`]: the invoice,
-//! the price it expected and what has been received for it) to the shop's webhook URL
-//! (`http://` or `https://`), signed with standard HMAC-SHA256 (RFC 2104) over
-//! `"{timestamp}.{body}"` and sent as `X-XCR-Signature: t=<unix seconds>,v1=<64 hex>`
-//! ([`webhook_signature`]). Merchants check it with [`verify_webhook_signature`] (or its
-//! three-line equivalent in any language, see the README) and refuse old timestamps.
+//! When a payment settles, the gateway `POST`s a JSON event ([`payment_event_json`]: a unique
+//! event id, the invoice, the price it expected and what has been received for it) to the shop's
+//! `https://` webhook URL ([`check_webhook_url`]; `http://` only on this computer). Each delivery
+//! is signed with standard HMAC-SHA256 (RFC 2104) over `"{timestamp}.{body}"` and sent as
+//! `X-XCR-Signature: t=<unix seconds>,v1=<64 hex>` ([`webhook_signature`]). Deliveries go through
+//! a queue kept on disk ([`outbox::WebhookOutbox`]) and are retried, with the same event id,
+//! until the shop answers `2xx`.
+//!
+//! Merchants check each delivery with [`verify_webhook`] (or its few-line equivalent in any
+//! language, see the README): the signature, a timestamp within the tolerance, and the event id,
+//! which they handle once ([`ProcessedWebhooks`]). Together these stop a captured delivery from
+//! being replayed: a late copy is stale, and a copy within the tolerance repeats an id already
+//! handled.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -64,6 +71,8 @@ use xcr_types::{Amount, Hash32};
 
 use crate::hmac::{hmac_sha256, hmac_sha256_parts};
 use crate::json_escape;
+
+pub mod outbox;
 
 /// Zero-dependency embeddable JavaScript checkout widget served at `GET /embed/xcr-checkout.js`.
 pub const EMBED_CHECKOUT_JS: &str = r##"(function(){
@@ -179,21 +188,26 @@ fn now_unix() -> u64 {
 
 /// The `X-XCR-Signature` value for a webhook `body` sent at `timestamp` (unix seconds):
 /// `t=<timestamp>,v1=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`.
+///
+/// The body carries the event's unique `id` (always its first field), so the signature covers
+/// the timestamp, the event id and the body together.
 pub fn webhook_signature(secret: &str, timestamp: u64, body: &str) -> String {
     let t = timestamp.to_string();
     let mac = hmac_sha256_parts(secret.as_bytes(), &[t.as_bytes(), b".", body.as_bytes()]);
     format!("t={t},v1={}", hex(&mac))
 }
 
-/// Why [`verify_webhook_signature`] refused a webhook.
+/// Why [`verify_webhook`] refused a webhook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebhookSignatureError {
-    /// The header is not `t=<digits>,v1=<64 hex>[,v1=…]`.
+    /// The header is not `t=<digits>,v1=<64 hex>[,v1=…]` (other keys are ignored).
     Malformed,
     /// No `v1` signature matches the body under this secret.
     Mismatch,
     /// The signature is good but its timestamp is further from now than the tolerance: a replay.
     Stale,
+    /// The signature is good but the body does not start with the event's `"id"`.
+    NoEventId,
 }
 
 impl std::fmt::Display for WebhookSignatureError {
@@ -202,24 +216,59 @@ impl std::fmt::Display for WebhookSignatureError {
             Self::Malformed => "malformed X-XCR-Signature header",
             Self::Mismatch => "X-XCR-Signature does not match the body",
             Self::Stale => "X-XCR-Signature timestamp is outside the tolerance (replayed?)",
+            Self::NoEventId => "the webhook body does not start with an event id",
         })
     }
 }
 
-/// Checks a webhook as a merchant's server must: `header_value` is the `X-XCR-Signature`
-/// header, `body` the raw request body exactly as received (before any JSON parsing),
-/// `now_unix` the receiver's clock and `tolerance_secs` how old (or how far ahead) the
-/// timestamp may be ([`DEFAULT_WEBHOOK_TOLERANCE_SECS`]). Returns the signed timestamp.
+impl std::error::Error for WebhookSignatureError {}
+
+/// A webhook whose signature and timestamp checked out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedWebhook {
+    /// When this delivery was signed (unix seconds). A retry is signed again, so it has a
+    /// later timestamp than the first delivery of the same event.
+    pub timestamp: u64,
+    /// The event's unique id (`evt_` and 32 hex digits). Every delivery of one event, retries
+    /// included, carries the same id: handle each id once ([`ProcessedWebhooks`]).
+    pub event_id: String,
+}
+
+/// The longest event id accepted.
+const MAX_EVENT_ID_LEN: usize = 64;
+
+/// The event id a webhook body starts with (`{"id":"<id>",…`), if it has one.
+pub fn webhook_event_id(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix(r#"{"id":""#)?;
+    let (id, _) = rest.split_once('"')?;
+    (!id.is_empty()
+        && id.len() <= MAX_EVENT_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    .then_some(id)
+}
+
+/// Checks a webhook as a merchant's server must, and returns its timestamp and event id.
+///
+/// `header_value` is the `X-XCR-Signature` header, `body` the raw request body exactly as
+/// received (before any JSON parsing), `now_unix` the receiver's clock and `tolerance_secs`
+/// how old (or how far ahead) the timestamp may be ([`DEFAULT_WEBHOOK_TOLERANCE_SECS`]).
+///
+/// A good signature proves the gateway sent this body at that time. It does not prove the
+/// event is new to you: a retry, or a delivery replayed within the tolerance, has a good
+/// signature too. So handle each [`VerifiedWebhook::event_id`] once ([`ProcessedWebhooks`]).
 ///
 /// Any `v1` entry may match, so a sender can sign with an old and a new secret while the
-/// secret is changed. The comparison is constant-time.
-pub fn verify_webhook_signature(
+/// secret is changed. Keys other than `t` and `v1` are ignored, so a later signature scheme
+/// can be sent beside `v1` while receivers move to it. The comparison is constant-time.
+pub fn verify_webhook(
     secret: &str,
     body: &str,
     header_value: &str,
     now_unix: u64,
     tolerance_secs: u64,
-) -> Result<u64, WebhookSignatureError> {
+) -> Result<VerifiedWebhook, WebhookSignatureError> {
     let mut timestamp = None;
     let mut candidates = Vec::new();
     for item in header_value.trim().split(',') {
@@ -259,7 +308,118 @@ pub fn verify_webhook_signature(
     if now_unix.abs_diff(t) > tolerance_secs {
         return Err(WebhookSignatureError::Stale);
     }
-    Ok(t)
+    let event_id = webhook_event_id(body).ok_or(WebhookSignatureError::NoEventId)?;
+    Ok(VerifiedWebhook {
+        timestamp: t,
+        event_id: event_id.to_owned(),
+    })
+}
+
+/// [`verify_webhook`], returning only the signed timestamp.
+pub fn verify_webhook_signature(
+    secret: &str,
+    body: &str,
+    header_value: &str,
+    now_unix: u64,
+    tolerance_secs: u64,
+) -> Result<u64, WebhookSignatureError> {
+    verify_webhook(secret, body, header_value, now_unix, tolerance_secs).map(|v| v.timestamp)
+}
+
+/// How long [`ProcessedWebhooks`] remembers an event id by default: 5 days, longer than the
+/// gateway keeps retrying one event ([`outbox::DELIVERY_WINDOW_SECS`]) plus the tolerance.
+pub const DEFAULT_PROCESSED_KEEP_SECS: u64 = 5 * 86_400;
+
+// A retry of an event is always recognised as long as its id is remembered.
+const _: () = assert!(
+    DEFAULT_PROCESSED_KEEP_SECS > outbox::DELIVERY_WINDOW_SECS + DEFAULT_WEBHOOK_TOLERANCE_SECS
+);
+
+/// The event ids a merchant's server has already handled, so a retry or a replayed delivery
+/// of the same event is answered `200` and not acted on twice.
+///
+/// Record an id with [`Self::mark_processed`] only once the event's effect (the order marked
+/// paid) is stored. If handling fails, answer an error and do not record it: the gateway sends
+/// the same event, with the same id, again. Keep the ids where your orders are (for example a
+/// unique column in your database) or [`Self::save`] them, so a restart forgets nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessedWebhooks {
+    /// Event id -> when it was handled (unix seconds).
+    seen: std::collections::BTreeMap<String, u64>,
+    keep_secs: u64,
+}
+
+impl ProcessedWebhooks {
+    /// An empty set that forgets an id `keep_secs` after it was handled.
+    pub fn new(keep_secs: u64) -> Self {
+        Self {
+            seen: std::collections::BTreeMap::new(),
+            keep_secs,
+        }
+    }
+
+    /// Whether the event `id` was handled (and is not yet forgotten).
+    pub fn already_processed(&self, id: &str) -> bool {
+        self.seen.contains_key(id)
+    }
+
+    /// Records that the event `id` was handled at `now_unix`, and forgets ids older than the
+    /// keep time. Returns `false` if it was already recorded.
+    pub fn mark_processed(&mut self, id: &str, now_unix: u64) -> bool {
+        let keep = self.keep_secs;
+        self.seen
+            .retain(|_, at| now_unix.saturating_sub(*at) <= keep);
+        if self.seen.contains_key(id) {
+            return false;
+        }
+        self.seen.insert(id.to_owned(), now_unix);
+        true
+    }
+
+    /// How many ids are remembered.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether no id is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// Reads ids saved by [`Self::save`]; a missing file is an empty set.
+    pub fn load(path: &std::path::Path, keep_secs: u64) -> io::Result<Self> {
+        let mut set = Self::new(keep_secs);
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(set),
+            Err(e) => return Err(e),
+        };
+        for line in text.lines() {
+            let mut parts = line.split(' ');
+            let (Some(id), Some(at), None) = (parts.next(), parts.next(), parts.next()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "not a processed-webhooks file",
+                ));
+            };
+            let at = at
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad time"))?;
+            set.seen.insert(id.to_owned(), at);
+        }
+        Ok(set)
+    }
+
+    /// Saves the ids (one `id unix-seconds` line each) through a temporary file, flushed to
+    /// disk before it replaces `path`. Event ids are not secret.
+    pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
+        let text: String = self
+            .seen
+            .iter()
+            .map(|(id, at)| format!("{id} {at}\n"))
+            .collect();
+        outbox::write_durably(path, text.as_bytes())
+    }
 }
 
 /// The secret earlier builds signed webhooks with when none was given. It is published in the
@@ -293,22 +453,124 @@ pub fn check_webhook_secret(secret: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks a webhook URL can be delivered to: `http://` or `https://`, with no spaces or
-/// control characters. `https://` is sent by the system's `curl` (TLS 1.2 or later, as
-/// `xcr-sdk` resolves remote handles), so it must be installed.
-pub fn check_webhook_url(url: &str) -> Result<(), String> {
-    let url = url.trim();
+/// Where a webhook goes, read from its URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebhookTarget<'a> {
+    https: bool,
+    /// `host[:port]` exactly as in the URL (the HTTP `Host` header).
+    authority: &'a str,
+    /// The host, without the brackets of an IPv6 address.
+    host: &'a str,
+    port: u16,
+    /// The path and query, starting with `/`.
+    path: String,
+}
+
+impl WebhookTarget<'_> {
+    /// Whether the host is this computer: `localhost`, or a loopback address
+    /// (`127.0.0.0/8`, `::1`).
+    fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+/// Reads a webhook URL: `https://` (or `http://`), a host and an optional port, and an
+/// optional path. No spaces, control characters, user names or fragments.
+fn parse_webhook_url(url: &str) -> Result<WebhookTarget<'_>, String> {
     if url.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(String::from(
             "the webhook URL must not contain spaces or control characters",
         ));
     }
-    if url.starts_with("http://") {
-        return Ok(());
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(String::from("the webhook URL must start with https://"));
+    };
+    if rest.contains('#') {
+        return Err(String::from("the webhook URL must not have a #fragment"));
     }
-    if !url.starts_with("https://") {
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(split);
+    if authority.contains('@') {
         return Err(String::from(
-            "the webhook URL must start with https:// (or http://)",
+            "the webhook URL must not contain a user name or password",
+        ));
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6
+            .split_once(']')
+            .ok_or_else(|| String::from("the webhook URL has an unclosed [IPv6 address]"))?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(String::from("the webhook URL has a bad [IPv6 address]"));
+        }
+        match after {
+            "" => (host, None),
+            p => (
+                host,
+                Some(p.strip_prefix(':').ok_or_else(|| {
+                    String::from("the webhook URL has text after its [IPv6 address]")
+                })?),
+            ),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(String::from("the webhook URL has no host"));
+    }
+    let port = match port {
+        None => {
+            if https {
+                443
+            } else {
+                80
+            }
+        }
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| String::from("the webhook URL has a bad port"))?,
+    };
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    Ok(WebhookTarget {
+        https,
+        authority,
+        host,
+        port,
+        path,
+    })
+}
+
+/// Checks a webhook URL can be delivered to.
+///
+/// It must be `https://`: a webhook says which orders were paid, and over plain HTTP anyone
+/// on the way could read it, hold it back or change it. `http://` is accepted only for this
+/// computer (`localhost`, `127.0.0.1` or `[::1]`), where the notification never crosses a
+/// network, for example a shop server on the same machine or a test. `https://` is sent by the
+/// system's `curl` (TLS 1.2 or later, certificates checked), so it must be installed.
+pub fn check_webhook_url(url: &str) -> Result<(), String> {
+    let target = parse_webhook_url(url.trim())?;
+    if !target.https {
+        if target.is_loopback() {
+            return Ok(());
+        }
+        return Err(String::from(
+            "the webhook URL must start with https://; http:// is accepted only for this computer (localhost, 127.0.0.1 or [::1]), where the notification never crosses a network",
         ));
     }
     match Command::new("curl")
@@ -319,7 +581,7 @@ pub fn check_webhook_url(url: &str) -> Result<(), String> {
     {
         Ok(st) if st.success() => Ok(()),
         _ => Err(String::from(
-            "https:// webhooks are sent with curl, which was not found; install curl or use an http:// URL on a network you trust",
+            "https:// webhooks are sent with curl, which was not found; install curl",
         )),
     }
 }
@@ -341,8 +603,13 @@ pub struct PaymentEvent {
     pub memo: String,
 }
 
-/// The JSON body of a `payment.settled` webhook for `event`, sent at `timestamp`, with a unique
-/// `id` a receiver can use to ignore a delivery it has already handled.
+/// A new event id: `evt_` and 32 hex digits (128 bits from the OS).
+pub fn new_event_id() -> String {
+    format!("evt_{}", &Hash32(xcr_crypto::os_random_32()).to_hex()[..32])
+}
+
+/// The JSON body of a `payment.settled` webhook for `event`, which happened at `timestamp`,
+/// with its unique `id` as the first field. Every delivery of the event sends this same body.
 ///
 /// `paid` is `true` once `received_bits` reaches `expected_bits`, and `null` when the gateway
 /// has no intent for the invoice (then the merchant must compare the amount itself).
@@ -372,42 +639,60 @@ pub fn payment_event_json(event: &PaymentEvent, timestamp: u64, id: &str) -> Str
     )
 }
 
-/// Sends a signed `payment.settled` webhook for `event` to `webhook_url` (`http://…` or
-/// `https://…`) and returns the receiver's HTTP status.
-pub fn dispatch_signed_webhook(
+/// Why one delivery attempt did not succeed.
+#[derive(Debug)]
+pub enum DeliveryError {
+    /// The receiver could not be reached or did not answer in time.
+    Transport(io::Error),
+    /// The receiver answered with this status, which is not `2xx`.
+    Status(u16),
+}
+
+impl std::fmt::Display for DeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "{e}"),
+            Self::Status(c) => write!(f, "the receiver answered HTTP {c}"),
+        }
+    }
+}
+
+/// Makes one delivery attempt of a webhook `body`: signs it now ([`webhook_signature`]) and
+/// `POST`s it to `webhook_url`. A retry of the same event sends the same body (and so the
+/// same event id) with a new signature. The gateway's own deliveries go through
+/// [`outbox::WebhookOutbox`], which retries until the receiver answers `2xx`.
+pub fn send_signed_webhook(
     webhook_url: &str,
     secret: &str,
-    event: &PaymentEvent,
-) -> io::Result<u16> {
-    let ts = now_unix();
-    let id = format!("evt_{}", &Hash32(xcr_crypto::os_random_32()).to_hex()[..32]);
-    let body = payment_event_json(event, ts, &id);
-    let sig = webhook_signature(secret, ts, &body);
-    deliver(webhook_url, &sig, &body)
+    body: &str,
+) -> Result<u16, DeliveryError> {
+    let sig = webhook_signature(secret, now_unix(), body);
+    match deliver(webhook_url, &sig, body) {
+        Ok(code) if (200..300).contains(&code) => Ok(code),
+        Ok(code) => Err(DeliveryError::Status(code)),
+        Err(e) => Err(DeliveryError::Transport(e)),
+    }
 }
 
 /// Posts a signed body to `webhook_url`.
 fn deliver(webhook_url: &str, sig: &str, body: &str) -> io::Result<u16> {
     let url = webhook_url.trim();
     check_webhook_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if url.starts_with("https://") {
+    let target =
+        parse_webhook_url(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if target.https {
         return deliver_https(url, sig, body);
     }
-    let rest = &url["http://".len()..];
-    let (host_port, path_part) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
-        None => (rest, String::from("/")),
-    };
-    let addr_spec = if host_port.contains(':') {
-        host_port.to_owned()
-    } else {
-        format!("{host_port}:80")
-    };
-    let host_header = host_port.split(':').next().unwrap_or(host_port);
-    let sock_addr: SocketAddr = addr_spec
+    // Plain HTTP goes to this computer only, whatever `localhost` resolves to.
+    let sock_addr: SocketAddr = (target.host, target.port)
         .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "webhook host lookup failed"))?;
+        .find(|a| a.ip().is_loopback())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "an http:// webhook must resolve to a loopback address",
+            )
+        })?;
 
     let timeout = Duration::from_secs(3);
     let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)?;
@@ -415,7 +700,9 @@ fn deliver(webhook_url: &str, sig: &str, body: &str) -> io::Result<u16> {
     stream.set_write_timeout(Some(timeout))?;
 
     let req = format!(
-        "POST {path_part} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\n{WEBHOOK_SIGNATURE_HEADER}: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{WEBHOOK_SIGNATURE_HEADER}: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        target.path,
+        target.authority,
         body.len()
     );
     stream.write_all(req.as_bytes())?;
@@ -437,9 +724,9 @@ fn curl_config_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Posts over HTTPS with the system's `curl` (TLS 1.2 or later, certificates checked). The URL,
-/// the signature and the body go in through `curl`'s config on standard input, never on its
-/// command line, where other users of the computer could read them.
+/// Posts over HTTPS with the system's `curl` (TLS 1.2 or later, certificates checked, no
+/// redirects followed). The URL, the signature and the body go in through `curl`'s config on
+/// standard input, never on its command line, where other users of the computer could read them.
 fn deliver_https(url: &str, sig: &str, body: &str) -> io::Result<u16> {
     let config = format!(
         "url = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = {}\ndata-binary = {}\n",
@@ -632,7 +919,9 @@ mod tests {
         });
 
         let url = format!("http://{addr}/hooks/xcr");
-        let code = dispatch_signed_webhook(&url, secret, &event()).unwrap();
+        let id = new_event_id();
+        let sent = payment_event_json(&event(), now_unix(), &id);
+        let code = send_signed_webhook(&url, secret, &sent).unwrap();
         assert_eq!(code, 200);
 
         let captured = receiver.join().unwrap();
@@ -644,10 +933,11 @@ mod tests {
         let sig_val = sig_line.split_once(':').unwrap().1.trim();
         assert!(sig_val.starts_with("t="), "{sig_val}");
         let now = now_unix();
-        let t =
-            verify_webhook_signature(secret, body, sig_val, now, DEFAULT_WEBHOOK_TOLERANCE_SECS)
-                .unwrap();
-        assert!(now.abs_diff(t) <= 2);
+        let verified =
+            verify_webhook(secret, body, sig_val, now, DEFAULT_WEBHOOK_TOLERANCE_SECS).unwrap();
+        assert!(now.abs_diff(verified.timestamp) <= 2);
+        assert_eq!(verified.event_id, id);
+        assert_eq!(body, sent);
         assert_eq!(
             verify_webhook_signature("wrong_secret_value", body, sig_val, now, 300),
             Err(WebhookSignatureError::Mismatch)
@@ -677,6 +967,15 @@ mod tests {
             format!("1765000000.{body}").as_bytes(),
         );
         assert_eq!(sig, format!("t=1765000000,v1={}", hex(&mac)));
+
+        // The example on the developer site (xcr-web `dev/accept-payments`, secret
+        // `whsec_test`), computed there with Python's `hmac`.
+        let body = r#"{"id":"evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1","event":"payment.settled","timestamp":1798761600,"invoice":"ORDER-1001","expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR","bits":4950000,"one_time_address":"xcr1_abc","memo":"ORDER-1001: Flat white"}"#;
+        let header =
+            "t=1798761600,v1=0f78a48ecfe2aa6d75444ae27693491c97139d54bb5353953957e67e26915ea4";
+        assert_eq!(webhook_signature("whsec_test", 1_798_761_600, body), header);
+        let v = verify_webhook("whsec_test", body, header, 1_798_761_600, 300).unwrap();
+        assert_eq!(v.event_id, "evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1");
     }
 
     #[test]
@@ -736,6 +1035,81 @@ mod tests {
         }
     }
 
+    /// The verifier hands back the event id, which is inside the signed body, so a receiver can
+    /// handle each event once: a retry (new timestamp, same id) and a replay within the
+    /// tolerance (same everything) both repeat an id already handled.
+    #[test]
+    fn verified_webhooks_name_their_event_and_each_event_is_handled_once() {
+        let secret = "whsec_merchant_secret";
+        let body = payment_event_json(
+            &event(),
+            1_765_000_000,
+            "evt_0123456789abcdef0123456789abcdef",
+        );
+        let first = webhook_signature(secret, 1_765_000_000, &body);
+        let retry = webhook_signature(secret, 1_765_000_030, &body);
+        let a = verify_webhook(secret, &body, &first, 1_765_000_001, 300).unwrap();
+        let b = verify_webhook(secret, &body, &retry, 1_765_000_031, 300).unwrap();
+        assert_eq!(a.event_id, "evt_0123456789abcdef0123456789abcdef");
+        assert_eq!(a.event_id, b.event_id);
+        assert_ne!(a.timestamp, b.timestamp);
+
+        let mut done = ProcessedWebhooks::new(DEFAULT_PROCESSED_KEEP_SECS);
+        assert!(!done.already_processed(&a.event_id));
+        assert!(done.mark_processed(&a.event_id, 1_765_000_001));
+        // The retry, and a captured copy replayed within the tolerance, are recognised.
+        assert!(done.already_processed(&b.event_id));
+        let replayed = verify_webhook(secret, &body, &first, 1_765_000_200, 300).unwrap();
+        assert!(done.already_processed(&replayed.event_id));
+        assert!(!done.mark_processed(&replayed.event_id, 1_765_000_200));
+        // A replay after the tolerance is refused before the id matters.
+        assert_eq!(
+            verify_webhook(secret, &body, &first, 1_765_000_301, 300),
+            Err(WebhookSignatureError::Stale)
+        );
+        // Ids are remembered for longer than the gateway retries one event, then forgotten.
+        let later = 1_765_000_001 + DEFAULT_PROCESSED_KEEP_SECS + 1;
+        assert!(done.mark_processed("evt_other", later));
+        assert!(!done.already_processed(&a.event_id));
+        assert_eq!(done.len(), 1);
+
+        // They survive a restart of the receiver.
+        let path = std::env::temp_dir().join(format!(
+            "xcr-processed-{}-{}",
+            std::process::id(),
+            new_event_id()
+        ));
+        done.save(&path).unwrap();
+        let back = ProcessedWebhooks::load(&path, DEFAULT_PROCESSED_KEEP_SECS).unwrap();
+        assert_eq!(back, done);
+        let _ = std::fs::remove_file(&path);
+        assert!(ProcessedWebhooks::load(&path, 1).unwrap().is_empty());
+
+        // A body without a leading id is not a gateway event.
+        let no_id = r#"{"event":"payment.settled"}"#;
+        let sig = webhook_signature(secret, 1_765_000_000, no_id);
+        assert_eq!(
+            verify_webhook(secret, no_id, &sig, 1_765_000_000, 300),
+            Err(WebhookSignatureError::NoEventId)
+        );
+        for bad in [
+            r#"{"id":""}"#,
+            r#"{"id":"a b"}"#,
+            r#"{"id":"x"#,
+            r#" {"id":"x"}"#,
+        ] {
+            assert_eq!(webhook_event_id(bad), None, "{bad}");
+        }
+        // A memo cannot pose as the id: it is escaped, and the id comes first.
+        let mut tricky = event();
+        tricky.memo = String::from(r#"","id":"evt_forged"#);
+        let body = payment_event_json(&tricky, 1, "evt_real");
+        assert_eq!(webhook_event_id(&body), Some("evt_real"));
+        // Unknown keys (a later scheme sent beside v1) are ignored.
+        let with_v2 = format!("{},v2=abc", webhook_signature(secret, 1_765_000_000, &body));
+        assert!(verify_webhook(secret, &body, &with_v2, 1_765_000_000, 300).is_ok());
+    }
+
     #[test]
     fn checkout_intents_verify_only_as_signed_and_while_open() {
         let secret = "whsec_merchant_secret";
@@ -783,12 +1157,56 @@ mod tests {
         assert!(CheckoutIntent::from_query("invoice=ORDER-1&amount_bits=5").is_none());
     }
 
+    /// Webhooks cross the network only over HTTPS; plain HTTP is accepted only for this
+    /// computer, and is refused at delivery time too if the name does not resolve to it.
     #[test]
-    fn webhook_urls_are_http_or_https_only() {
-        assert!(check_webhook_url("http://127.0.0.1:9000/hook").is_ok());
-        assert!(check_webhook_url("ftp://example.com/hook").is_err());
-        assert!(check_webhook_url("http://exa mple.com/hook").is_err());
-        assert!(check_webhook_url("https://example.com/\nhook").is_err());
+    fn webhook_urls_must_be_https_except_on_this_computer() {
+        for ok in [
+            "http://127.0.0.1:9000/hook",
+            "http://127.8.9.10/hook",
+            "http://localhost:3000/xcr?shop=1",
+            "http://LOCALHOST/",
+            "http://[::1]:8080/hook",
+        ] {
+            assert!(check_webhook_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://example.com/hook",
+            "http://192.168.1.20:8080/hook",
+            "http://10.0.0.5/hook",
+            "http://[2001:db8::1]/hook",
+            "http://localhost.example.com/hook",
+            "http://127.0.0.1.example.com/hook",
+            "http://localhost@example.com/hook",
+            "http://user:pw@127.0.0.1/hook",
+            "ftp://example.com/hook",
+            "HTTP://127.0.0.1/hook",
+            "http://exa mple.com/hook",
+            "https://example.com/\nhook",
+            "https://example.com/hook#frag",
+            "https://:443/hook",
+            "https://example.com:0/hook",
+            "https://example.com:99999/hook",
+            "https://[::1/hook",
+            "https://[::1]x/hook",
+        ] {
+            assert!(check_webhook_url(bad).is_err(), "{bad}");
+        }
+        let t = parse_webhook_url("https://shop.example:8443?x=1").unwrap();
+        assert_eq!(
+            (t.https, t.authority, t.host, t.port, t.path.as_str()),
+            (true, "shop.example:8443", "shop.example", 8443, "/?x=1")
+        );
+        let t = parse_webhook_url("http://[::1]/h").unwrap();
+        assert_eq!((t.host, t.port, t.authority), ("::1", 80, "[::1]"));
+        assert!(t.is_loopback());
+        // `deliver` checks the scheme again, so a non-loopback http URL is never sent.
+        assert_eq!(
+            deliver("http://example.com/hook", "t=1,v1=00", "{}")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert_eq!(
             curl_config_string(r#"{"a":"b\"c"}"#),
             r#""{\"a\":\"b\\\"c\"}""#

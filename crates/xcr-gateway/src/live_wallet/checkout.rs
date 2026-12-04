@@ -43,7 +43,7 @@ use super::LiveWalletGateway;
 use super::invoices::reference_of;
 use crate::json_escape;
 use crate::server::Surface;
-use crate::webhook::{CheckoutIntent, PaymentEvent, dispatch_signed_webhook};
+use crate::webhook::{CheckoutIntent, PaymentEvent};
 
 /// Smallest payment the shop covers the network fee for (0.01 XCR).
 pub(super) const COVER_FEE_MIN_PAYMENT_BITS: u64 = 10_000;
@@ -208,7 +208,7 @@ impl LiveWalletGateway {
         self.index.record_payment(kind, memo, amount.bits());
     }
 
-    /// Tells the shop's webhook, if it has one, that `amount` arrived from `from` with `memo`.
+    /// Queues a webhook for the shop, if it has one, saying that `amount` arrived from `from` with `memo`.
     /// For a checkout payment (`checkout`), the event names the invoice the memo names, its
     /// price and everything received for it so far.
     pub(super) fn notify_webhook(
@@ -218,7 +218,7 @@ impl LiveWalletGateway {
         memo: String,
         checkout: bool,
     ) {
-        let Some(url) = self.webhook_url.clone() else {
+        let Some(outbox) = self.webhook.as_ref() else {
             return;
         };
         let (invoice, expected_bits) = match self.invoices.named_by(&memo) {
@@ -237,10 +237,8 @@ impl LiveWalletGateway {
             from,
             memo,
         };
-        let secret = self.webhook_secret.clone();
-        std::thread::spawn(move || {
-            let _ = dispatch_signed_webhook(&url, &secret, &event);
-        });
+        // Queued on disk and retried, with the same event id, until the shop answers 2xx.
+        outbox.enqueue(&event);
     }
 
     /// Covers the network fee of a customer's payment to this shop (`POST /api/cover-fee` with
