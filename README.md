@@ -193,7 +193,7 @@ The header may carry keys other than `t` and `v1`; ignore them. If the signature
 - **Using the wallet from another machine:** tunnel to the wallet listener, for example `ssh -L 8081:127.0.0.1:8081 shop-host`, and open `http://127.0.0.1:8081/login#<token>` with the token from the shop host's token file. Do not expose the wallet through a proxy or a public bind.
 - **Request handling:** the gateway rejects `Transfer-Encoding` (`501`), malformed, repeated or conflicting `Content-Length` and any request head that two HTTP readers could understand differently (`400`), and oversized requests (`413`, `431`). Each connection is read and answered on its own thread, with deadlines on the whole read and the whole write (`408`) and a limit on open connections (`503`), so a slow client cannot stall the gateway.
 - **Webhooks:** sent only over HTTPS with certificates checked (plain HTTP only to a loopback address, checked again after the name is resolved), never following a redirect. Each delivery is signed with the time it is sent, and each event has one id for all its deliveries, so a receiver that follows [step 3](#checkout-for-merchants) refuses a replayed or repeated notification. The queue of undelivered events (`<wallet>.webhooks`, or `.testnet.webhooks` and `.devnet.webhooks`) is sealed with ChaCha20-Poly1305 under a key derived from the webhook secret (on Linux and macOS the file is also readable by its owner only).
-- **Atomic-swap contract:** `swaps/CreditAtomicSwap.sol` records the amount of ERC-20 tokens actually received and reverts if it is less than the amount asked for.
+- **Atomic-swap contract:** `swaps/CreditAtomicSwap.sol` is immutable and ownerless. It takes one lock across every state-changing function, so ERC-777 hooks and ETH receivers cannot call back in, and closes each escrow before paying out. It accepts tokens that return nothing (USDT) and refuses tokens that return `false`. It records the amount of ERC-20 tokens actually received and reverts if that is less than the amount asked for, so fee-on-transfer tokens cannot be locked. Rebasing tokens (stETH, AMPL) are not supported. The claim checks SHA-256 over exactly 32 bytes, as Credits does. A single lock runs from 15 minutes to 30 days.
 
 ### Use as a library
 
@@ -212,7 +212,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-- **Continuous integration:** `.github/workflows/ci.yml` runs the three `cargo` checks above on Linux, Windows and macOS.
+- **Continuous integration:** `.github/workflows/ci.yml` runs the three `cargo` checks above on Linux, Windows and macOS, and compiles and tests the swap contract on Linux.
+- **Swap contract:** `cd swaps && npm ci --ignore-scripts && npm test` compiles `CreditAtomicSwap.sol` with solc 0.8.38 (a warning fails it) and runs its tests in an in-process EVM (`swaps/test/`). This needs Node.js 20.19 or later. The npm packages are test tooling only, pinned in `swaps/package-lock.json`; nothing the gateway ships depends on them.
 - **Browser test:** the web micropass has a Playwright test that is skipped unless you ask for it. See [`crates/xcr-gateway/tests/browser/README.md`](crates/xcr-gateway/tests/browser/README.md).
 - **Explorer feed:** `.github/workflows/explorer.yml` runs `xcr-gateway --snapshot` every 10 minutes and publishes the result as `explorer.json` on the `explorer-data` branch, which the practice-network explorer on `xcr-credits.net` reads.
 - **Updating the core pin:** change the `core-X.Y.Z` tag on every `xcr-*` dependency in `crates/xcr-gateway/Cargo.toml`, then run `cargo fetch`.

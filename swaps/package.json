@@ -1,0 +1,18 @@
+{
+  "name": "xcr-credit-atomic-swap-tests",
+  "private": true,
+  "description": "Compiles swaps/CreditAtomicSwap.sol with solc and runs its tests in an in-process EVM. Test tooling only; nothing here is shipped.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/swap.test.js"
+  },
+  "devDependencies": {
+    "@ethereumjs/block": "10.1.3",
+    "@ethereumjs/common": "10.1.3",
+    "@ethereumjs/util": "10.1.3",
+    "@ethereumjs/vm": "10.1.3",
+    "@noble/hashes": "2.4.0",
+    "solc": "0.8.38"
+  }
+}

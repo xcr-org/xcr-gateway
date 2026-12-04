@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Swap-contract test tooling (swaps/package-lock.json pins it)
+/swaps/node_modules/
+
 # IDEs, Agents & Editors
 .claude/
 .idea/

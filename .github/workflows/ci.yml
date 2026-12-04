@@ -87,3 +87,23 @@ jobs:
         with:
           command: check advisories bans licenses sources
           arguments: --locked
+
+  # The atomic-swap contract: compile it with solc (a warning fails the job) and run its tests in
+  # an in-process EVM. The packages are test tooling only, pinned with their hashes in
+  # swaps/package-lock.json and installed without running their install scripts. The runner's
+  # own Node.js is used (20.19 or later).
+  swap-contract:
+    name: Swap contract (solc + EVM tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install solc and the test EVM
+        working-directory: swaps
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Compile and test CreditAtomicSwap.sol
+        working-directory: swaps
+        run: |
+          node --version
+          npm test
