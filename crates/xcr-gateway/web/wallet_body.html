@@ -68,7 +68,7 @@
         <label>Amount (`XCR` — e.g. `4.95` or `0.25`)
           <input type="text" id="payAmount" value="4.95" />
         </label>
-        <label>Recipient (`xcrstealth2_...`, `user@host:port`, or `@contact`)
+        <label>Recipient (`address/private:...`, `user@host:port`, or `@contact`)
           <input type="text" id="payTo" value="merchant-pos-terminal" class="mono" />
         </label>
         <div style="display:flex;gap:6px;">
@@ -163,7 +163,7 @@
           <input type="text" id="subLabel" value="Cloud Pro" placeholder="Label" />
           <input type="text" id="subAmt" value="2.50" placeholder="XCR" style="max-width:90px;" />
         </div>
-        <input type="text" id="subTo" value="saas-provider" placeholder="Recipient (`xcrstealth2_...` or `@handle`)" class="mono" />
+        <input type="text" id="subTo" value="saas-provider" placeholder="Recipient (`address/private:...` or `@handle`)" class="mono" />
         <div style="display:flex;gap:6px;">
           <button class="sec" style="flex:1" onclick="addSub()">Authorize Mandate</button>
           <button style="flex:1" onclick="runSubs()">Run Due Cycles</button>

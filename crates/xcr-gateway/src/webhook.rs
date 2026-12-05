@@ -1096,7 +1096,7 @@ mod tests {
             expected_bits: Some(4_950_000),
             received_bits: 4_950_000,
             amount: Amount::from_chips(495).unwrap(),
-            from: String::from("xcr1_deadbeef1234"),
+            from: String::from("address:deadbeef1234"),
             memo: String::from("WEB-102938: Indie Game Key"),
         }
     }
@@ -1168,7 +1168,7 @@ mod tests {
 
         // The example on the developer site (xcr-web `dev/accept-payments`, secret
         // `whsec_test`), computed there with Python's `hmac`.
-        let body = r#"{"id":"evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1","event":"payment.settled","timestamp":1798761600,"invoice":"ORDER-1001","expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR","bits":4950000,"one_time_address":"xcr1_abc","memo":"ORDER-1001: Flat white"}"#;
+        let body = r#"{"id":"evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1","event":"payment.settled","timestamp":1798761600,"invoice":"ORDER-1001","expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR","bits":4950000,"one_time_address":"address:abc","memo":"ORDER-1001: Flat white"}"#;
         let header =
             "t=1798761600,v1=0f78a48ecfe2aa6d75444ae27693491c97139d54bb5353953957e67e26915ea4";
         assert_eq!(webhook_signature("whsec_test", 1_798_761_600, body), header);

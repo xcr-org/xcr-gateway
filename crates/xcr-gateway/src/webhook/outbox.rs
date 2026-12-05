@@ -436,7 +436,7 @@ mod tests {
             expected_bits: Some(1_000_000),
             received_bits: 1_000_000,
             amount: Amount::from_chips(100).unwrap(),
-            from: String::from("xcr1_payer"),
+            from: String::from("address:payer"),
             memo: String::from("ORDER-7: tea\twith\nnewlines"),
         }
     }

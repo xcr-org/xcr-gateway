@@ -107,7 +107,7 @@ pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
         "xcr_getBalance" | "xcr_getMerkleProof" => {
             let addr_q = extract_json_str(body, "address").unwrap_or_default();
             if addr_q.len() < 6 {
-                return rpc_err(&id_val, -32602, "pass `\"address\":\"xcr1_...\"`");
+                return rpc_err(&id_val, -32602, "pass `\"address\":\"address:…\"`");
             }
             match rpc_call(
                 primary_node,
