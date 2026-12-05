@@ -287,7 +287,7 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
 fn build_inspect_json(seeds: &[(String, SocketAddr)], raw_q: &str) -> String {
     let q = raw_q.trim();
     if q.len() < 6 || q.len() > 140 {
-        return r#"{"found":false,"error":"enter at least 6 hex chars (`xcr1_...` or `tx_id`)"}"#
+        return r#"{"found":false,"error":"enter at least 6 hex chars (`address:…` or `tx_id`)"}"#
             .to_owned();
     }
 
@@ -652,7 +652,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   </header>
 
   <div class="search-bar">
-    <input id="qInput" class="mono" placeholder="Verify any Pocket (`xcr1_...`) or Transaction ID (`<256B` Merkle Inclusion Proof)..." onkeydown="if(event.key==='Enter')runInspect()" />
+    <input id="qInput" class="mono" placeholder="Verify any Pocket (`address:…`) or Transaction ID (`<256B` Merkle Inclusion Proof)..." onkeydown="if(event.key==='Enter')runInspect()" />
     <button onclick="runInspect()">Verify Proof</button>
   </div>
   <div id="inspectBox" class="section" style="display:none"></div>
@@ -859,7 +859,7 @@ mod tests {
     #[test]
     fn a_name_from_a_peer_is_passed_on_only_if_it_is_plain() {
         for ok in [
-            "xcr1_0123456789abcdef",
+            "address:0123456789abcdef",
             &"ab".repeat(32),
             "@treasury.xcr",
             "shop-7.xcr",

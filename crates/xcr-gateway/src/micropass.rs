@@ -522,13 +522,13 @@ mod tests {
         let seed = [7u8; 32];
         let mut book = MicropassBook::default();
         book.set_site("https://news.example", bits(20_000)).unwrap();
-        book.mark_used("xcrstealth2_shop", "X402-1", 2_000, 1_000)
+        book.mark_used("address/private:shop", "X402-1", 2_000, 1_000)
             .unwrap();
-        assert!(book.is_used("xcrstealth2_shop", "X402-1"));
-        assert!(!book.is_used("xcrstealth2_other", "X402-1"));
-        assert!(!book.is_used("xcrstealth2_shop", "X402-2"));
+        assert!(book.is_used("address/private:shop", "X402-1"));
+        assert!(!book.is_used("address/private:other", "X402-1"));
+        assert!(!book.is_used("address/private:shop", "X402-2"));
         assert!(
-            book.mark_used("xcrstealth2_shop", "X402-1", 2_000, 1_001)
+            book.mark_used("address/private:shop", "X402-1", 2_000, 1_001)
                 .is_err()
         );
 
@@ -541,9 +541,9 @@ mod tests {
         assert!(MicropassBook::open(&flipped, &seed).is_none());
 
         // An expired challenge is forgotten when the next is written down, not before.
-        book.mark_used("xcrstealth2_shop", "X402-3", 9_000, 3_000)
+        book.mark_used("address/private:shop", "X402-3", 9_000, 3_000)
             .unwrap();
-        assert!(!book.is_used("xcrstealth2_shop", "X402-1"));
+        assert!(!book.is_used("address/private:shop", "X402-1"));
 
         // The allowance needs both halves: the ceiling here, the monthly limit in the notebook.
         let mut nb = WalletNotebook::default();
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn requests_are_read_strictly() {
-        let good = r#"{"origin":"https://news.example","challenge_id":"X402-ab","resource":"/a/1","recipient":"xcrstealth2_x","amount_bits":"10000","network":"xcr-devnet-local","expires_unix":"1900000000","mac":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+        let good = r#"{"origin":"https://news.example","challenge_id":"X402-ab","resource":"/a/1","recipient":"address/private:x","amount_bits":"10000","network":"xcr-devnet-local","expires_unix":"1900000000","mac":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
         let req = MicropassRequest::from_json(good).unwrap();
         assert_eq!(req.origin, "https://news.example");
         assert_eq!(req.amount, bits(10_000));

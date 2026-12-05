@@ -1701,7 +1701,7 @@ mod tests {
     fn http_402_challenge_roundtrip_dust_rejection_and_anti_replay() {
         let mut gate = Http402Gate::with_secret(
             [0x55; 32],
-            "xcrstealth2_demo_recipient".to_owned(),
+            "address/private:demo_recipient".to_owned(),
             "xcr-mainnet-2027",
         );
         let price = Amount::from_chips(25).unwrap(); // 0.25 XCR
@@ -1744,7 +1744,7 @@ mod tests {
     fn mcp_server_enforces_per_call_and_daily_agent_caps() {
         let mut gate = Http402Gate::with_secret(
             [0x77; 32],
-            "xcrstealth2_shop".to_owned(),
+            "address/private:shop".to_owned(),
             "xcr-mainnet-2027",
         );
         let policy = ScopedAgentPolicy {
@@ -1789,7 +1789,7 @@ mod tests {
     /// approval opens exactly that payment, once.
     #[test]
     fn large_agent_payments_wait_for_the_owner() {
-        let mut gate = Http402Gate::with_secret([0x55; 32], "xcrstealth2_shop".to_owned(), "x");
+        let mut gate = Http402Gate::with_secret([0x55; 32], "address/private:shop".to_owned(), "x");
         let mut agent = ScopedAgentPocket::new(
             Some(ZeroizingSeed::new([0x42; 32])),
             ScopedAgentPolicy::default(),
